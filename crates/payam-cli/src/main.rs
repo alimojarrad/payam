@@ -24,6 +24,10 @@ enum Command {
     Ls {
         /// HOST or HOST:PATH; without a path, lists your home folder
         target: String,
+
+        /// Also show hidden entries, whose names start with a dot
+        #[arg(short, long)]
+        all: bool,
     },
 }
 
@@ -42,10 +46,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         config_file: cli.ssh_config,
     };
     match cli.command {
-        Command::Ls { target } => {
+        Command::Ls { target, all } => {
             let (host, path) = split_target(&target);
             let connection = Connection::open(host, options).await?;
             let mut entries = connection.sftp().await?.list(Path::new(path)).await?;
+            if !all {
+                entries.retain(|entry| !is_hidden(&entry.name));
+            }
             entries.sort_by(|a, b| a.name.cmp(&b.name));
 
             let mut out = std::io::stdout().lock();
@@ -69,6 +76,10 @@ fn split_target(target: &str) -> (&str, &str) {
         None => target.split_once(':').unwrap_or((target, "")),
     };
     (host, if path.is_empty() { "." } else { path })
+}
+
+fn is_hidden(name: &OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b".")
 }
 
 fn format_entry(entry: &Entry) -> String {
@@ -110,6 +121,12 @@ mod tests {
         assert_eq!(split_target("web:a:b"), ("web", "a:b"));
         assert_eq!(split_target("[::1]:/tmp"), ("::1", "/tmp"));
         assert_eq!(split_target("web:/a]b:c"), ("web", "/a]b:c"));
+    }
+
+    #[test]
+    fn names_starting_with_a_dot_are_hidden() {
+        assert!(is_hidden(OsStr::new(".env")));
+        assert!(!is_hidden(OsStr::new("notes.txt")));
     }
 
     #[test]
