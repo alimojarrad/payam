@@ -8,7 +8,7 @@ Scope and design are in [proposal.md](proposal.md).
 
 | Phase | Result | Status |
 |---|---|---|
-| 0. Foundation | Project builds, tests run, CI is set up | Waiting for the first CI run |
+| 0. Foundation | Project builds, tests run, CI is set up | Done |
 | 1. Connect and list | List a remote folder from the command line | Works on a real server; hardware key login still to try |
 | 2. Safe file transfer | Upload, download and resume one file | Not started |
 | 3. Folders, queue and speed | Many files, measured against `sftp` | Not started |
