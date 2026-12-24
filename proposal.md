@@ -82,7 +82,7 @@ transfer.
 | Language | Rust | Speed, memory safety, good async support |
 | Connection | System OpenSSH (`ssh`) | Existing config, agents, hardware keys and jump hosts keep working; we write no cryptography |
 | File protocol | SFTP | Supports listing, resuming and renaming |
-| SFTP library | `openssh-sftp-client`, to be confirmed in milestone 1 | Works over an existing `ssh` process |
+| SFTP library | `openssh-sftp-client`, to be confirmed in phase 3 | Works over an existing `ssh` process |
 | GUI | GTK4 + libadwaita | Native on GNOME, large lists, drag and drop |
 | Terminal | VTE | Mature GTK terminal widget |
 | License | GPL-3.0-or-later | Improvements stay open |
@@ -93,7 +93,7 @@ transfer.
 crates/
   payam-core/   connections, transfers, queue, resume; no GUI code
   payam-cli/    command-line tool for testing and benchmarks
-  payam-gui/    GTK4 application, added in milestone 2
+  payam-gui/    GTK4 application, added in phase 4
 ```
 
 ### Shared login
@@ -128,21 +128,10 @@ changes but not every possible one; an optional checksum can come later.
 SCP cannot list folders or resume. In this mode the app offers simple upload and
 download, and says clearly what is unavailable.
 
-## Milestones
+## Phases
 
-**1. Transfer engine and CLI.**
-List, upload, download and resume against a real OpenSSH server.
-*Done when* the tests below pass and the SFTP library is confirmed or replaced.
-
-**2. File browser.**
-Two panes, transfer queue, conflict handling and login prompts.
-*Done when* it can replace `sftp` for daily use.
-
-**3. Terminal and hosts.**
-Host list from `~/.ssh/config` and terminal tabs on the shared login.
-
-**4. Finishing v1.**
-Remote editing, server-to-server copy, SCP fallback, Flatpak and documentation.
+The work is split into seven phases, from the foundation to version 1.0. See
+[PHASES.md](PHASES.md) for the tasks and progress.
 
 ## How we measure success
 
@@ -162,14 +151,13 @@ These are targets, not results. `rsync` is measured too, as a reference.
 | Risk | Response |
 |---|---|
 | The SFTP library is too slow or limited | Test it first; the engine hides it behind our own interface |
-| Login prompts are awkward when driving `ssh` | Prototype passwords, passphrases, host keys and FIDO2 in milestone 1 |
-| Flatpak restricts access to SSH keys and the agent | Test a sandboxed build during milestone 2 |
+| Login prompts are awkward when driving `ssh` | Prototype passwords, passphrases, host keys and FIDO2 in phase 1 |
+| Flatpak restricts access to SSH keys and the agent | Test a sandboxed build during phase 4 |
 | Scope grows | Anything not listed under v1 waits |
 
 ## Open questions
 
 - Which file transfer problems bother us most today? The answer sets what gets
   optimised first.
-- Where will the project be hosted? This also decides the application ID.
 - What is the oldest Linux distribution we support? This sets the minimum GTK
   and libadwaita versions.

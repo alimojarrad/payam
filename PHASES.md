@@ -1,0 +1,94 @@
+# Phases
+
+We work on one phase at a time. A phase is finished only when every box under
+it is ticked and its "done when" check passes. New ideas go to
+[Later](#later), not into the current phase.
+
+Scope and design are in [proposal.md](proposal.md).
+
+| Phase | Result | Status |
+|---|---|---|
+| 0. Foundation | Project builds, tests run, CI is set up | Waiting for the first CI run |
+| 1. Connect and list | List a remote folder from the command line | Works on a real server; hardware key login still to try |
+| 2. Safe file transfer | Upload, download and resume one file | Not started |
+| 3. Folders, queue and speed | Many files, measured against `sftp` | Not started |
+| 4. File browser | First version of the GTK4 app | Not started |
+| 5. Terminal and hosts | Host list and terminal on the shared login | Not started |
+| 6. Version 1.0 | Remaining features, packaging, documentation | Not started |
+
+## Phase 0: Foundation
+
+- [x] Rust workspace with `payam-core` and `payam-cli`
+- [x] GPL-3.0 license, README and `.gitignore`
+- [x] Tests that start a private, temporary OpenSSH server
+- [x] CI workflow for formatting, lints and tests
+
+**Done when** CI passes on GitHub.
+
+## Phase 1: Connect and list
+
+- [x] Connect through the system `ssh`, using the existing SSH config
+- [x] One login shared by several sessions
+- [x] List a folder with type, size, permissions and modification time
+- [x] Useful errors for failed logins, unknown hosts and missing folders
+- [x] Try new host key, passphrase and password logins by hand
+- [ ] Try a hardware key login by hand
+
+**Done when** `payam-cli ls host:/path` works against a real server.
+
+## Phase 2: Safe file transfer
+
+- [ ] Download and upload one file, with progress and cancel
+- [ ] Temporary name first, then rename over the destination
+- [ ] Resume after a lost connection, only if the source is unchanged
+- [ ] Symbolic links, permissions and read-only folders handled
+- [ ] Conflict choices: overwrite, skip, rename, keep the newer
+- [ ] Tests that cut the connection and kill the app during a transfer
+
+**Done when** no test can leave a damaged file under the final name.
+
+## Phase 3: Folders, queue and speed
+
+- [ ] Transfer whole folders
+- [ ] Queue with pause, cancel, retry and a reason for every failure
+- [ ] Many small files sent in parallel, within the server's session limit
+- [ ] Repeatable benchmarks against `sftp` and `rsync`, with and without latency
+- [ ] Keep or replace `openssh-sftp-client`, based on the results
+
+**Done when** the speed targets in the proposal are met or revised with reasons.
+
+## Phase 4: File browser
+
+- [ ] Two panes, each local or remote
+- [ ] Transfer queue view
+- [ ] Password, passphrase and host key prompts in the app
+- [ ] Rename, delete, create folder, change permissions
+- [ ] Drag and drop, including with the desktop's file manager
+- [ ] Folders with 50,000 entries stay smooth
+- [ ] Early Flatpak build to test access to keys and the agent
+
+**Done when** it can replace `sftp` for daily use.
+
+## Phase 5: Terminal and hosts
+
+- [ ] Host list from `~/.ssh/config`, including `Include`, with search
+- [ ] Terminal tabs that reuse the file pane's login
+- [ ] Reconnect after a lost connection
+- [ ] Last folder remembered for each host
+
+**Done when** opening a host's files and terminal needs one login.
+
+## Phase 6: Version 1.0
+
+- [ ] Edit remote files, with a warning if the remote copy changed
+- [ ] Copy between two servers
+- [ ] SCP fallback
+- [ ] Flatpak release, user guide and screenshots
+
+**Done when** version 1.0 is released.
+
+## Later
+
+Ideas that are not part of version 1.0:
+
+- Saved passwords, editing `~/.ssh/config`, folder synchronisation

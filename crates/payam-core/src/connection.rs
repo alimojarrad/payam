@@ -1,0 +1,161 @@
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use openssh_sftp_client::{Sftp, SftpOptions};
+use tempfile::TempDir;
+use tokio::process::Command;
+
+use crate::{Error, SftpSession};
+
+/// If Payam is killed, the login closes by itself after this many idle seconds.
+const ORPHAN_TIMEOUT_SECS: u32 = 15;
+
+#[derive(Debug, Clone, Default)]
+pub struct ConnectOptions {
+    /// Use this SSH configuration file instead of the default ones.
+    pub config_file: Option<PathBuf>,
+}
+
+/// A login to one host. Every session opened from it shares that login.
+///
+/// The login ends when this is dropped, which also ends its sessions.
+#[derive(Debug)]
+pub struct Connection {
+    host: String,
+    options: ConnectOptions,
+    dir: TempDir,
+}
+
+impl Connection {
+    /// Logs in to `host`, which can be anything `ssh` accepts as a destination.
+    ///
+    /// `ssh` asks for passwords and new host keys on the controlling terminal.
+    pub async fn open(host: &str, options: ConnectOptions) -> Result<Self, Error> {
+        let connection = Self {
+            host: host.to_owned(),
+            options,
+            dir: control_dir().map_err(Error::ControlDir)?,
+        };
+        let log = connection.dir.path().join("login.log");
+
+        // With -f, ssh goes to the background only after logging in, so its
+        // exit status tells us whether the login worked.
+        let status = Command::from(connection.ssh())
+            .args(["-M", "-N", "-f", "-E"])
+            .arg(&log)
+            .arg("-o")
+            .arg(format!("ControlPersist={ORPHAN_TIMEOUT_SECS}"))
+            .arg("--")
+            .arg(host)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await
+            .map_err(Error::SshNotRunnable)?;
+
+        if status.success() {
+            Ok(connection)
+        } else {
+            Err(Error::Connect {
+                host: host.to_owned(),
+                reason: read_log(&log).unwrap_or_else(|| "ssh gave no reason".to_owned()),
+            })
+        }
+    }
+
+    /// Opens an SFTP session without logging in again.
+    pub async fn sftp(&self) -> Result<SftpSession, Error> {
+        let log = tempfile::Builder::new()
+            .prefix("sftp-")
+            .tempfile_in(self.dir.path())
+            .map_err(Error::ControlDir)?;
+
+        let mut child = Command::from(self.ssh())
+            // If the shared login is gone, fail instead of asking for a
+            // password at an unexpected moment.
+            .args(["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-E"])
+            .arg(log.path())
+            .args(["-s", "--", &self.host, "sftp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(Error::SshNotRunnable)?;
+
+        let stdin = child.stdin.take().expect("stdin is piped");
+        let stdout = child.stdout.take().expect("stdout is piped");
+        match Sftp::new(stdin, stdout, SftpOptions::new()).await {
+            Ok(sftp) => Ok(SftpSession::new(sftp, child)),
+            Err(error) => {
+                // Let ssh finish writing its own, more useful, explanation.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+                let reason = read_log(log.path()).unwrap_or_else(|| {
+                    // ssh says nothing when a server refuses SFTP on a shared
+                    // login; the session just ends.
+                    format!("the server ended the session; it may not support SFTP ({error})")
+                });
+                Err(Error::SftpStart {
+                    host: self.host.clone(),
+                    reason,
+                })
+            }
+        }
+    }
+
+    /// The parts of the command line shared by every `ssh` we start.
+    fn ssh(&self) -> std::process::Command {
+        let mut command = std::process::Command::new("ssh");
+        if let Some(file) = &self.options.config_file {
+            command.arg("-F").arg(file);
+        }
+        command.arg("-S").arg(self.dir.path().join("ctl"));
+        // Settings meant for terminal logins would break or slow down ours.
+        // Port forwards, for example, may already be in use by a terminal.
+        for option in [
+            "ClearAllForwardings=yes",
+            "ForwardX11=no",
+            "RemoteCommand=none",
+            "RequestTTY=no",
+        ] {
+            command.args(["-o", option]);
+        }
+        command
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // This only talks to the local ssh process, so it returns quickly.
+        let _ = self
+            .ssh()
+            .args(["-O", "exit", "--", &self.host])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Creates a folder only this user can open. Its path must be short, because
+/// Unix socket paths are limited to about 100 bytes.
+fn control_dir() -> std::io::Result<TempDir> {
+    let parent = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    tempfile::Builder::new()
+        .prefix("payam-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+}
+
+/// What `ssh` wrote to its log, if anything.
+fn read_log(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(bytes.trim_ascii()).into_owned();
+    (!text.is_empty()).then_some(text)
+}
