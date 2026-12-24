@@ -33,14 +33,19 @@ pub struct Entry {
 /// An SFTP session on a [`Connection`](crate::Connection).
 #[derive(Debug)]
 pub struct SftpSession {
-    sftp: Sftp,
+    pub(crate) sftp: Sftp,
+    pub(crate) host: String,
     /// Kept so that `ssh` stops when the session is dropped.
     _ssh: Child,
 }
 
 impl SftpSession {
-    pub(crate) fn new(sftp: Sftp, ssh: Child) -> Self {
-        Self { sftp, _ssh: ssh }
+    pub(crate) fn new(sftp: Sftp, host: String, ssh: Child) -> Self {
+        Self {
+            sftp,
+            host,
+            _ssh: ssh,
+        }
     }
 
     /// Lists a remote folder in the server's order, without `.` and `..`.
@@ -76,7 +81,7 @@ impl SftpSession {
     }
 }
 
-fn kind(file_type: Option<FileType>) -> FileKind {
+pub(crate) fn kind(file_type: Option<FileType>) -> FileKind {
     match file_type {
         Some(t) if t.is_file() => FileKind::File,
         Some(t) if t.is_dir() => FileKind::Directory,

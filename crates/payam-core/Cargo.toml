@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes = "1.12.2"
 futures-util = "0.3.34"
 openssh-sftp-client = "0.15.12"
 tempfile = "3.27.0"
@@ -16,4 +17,4 @@ thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["process", "rt", "io-util", "time", "macros"] }
 
 [dev-dependencies]
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time"] }

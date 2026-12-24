@@ -517,6 +517,7 @@ dependencies = [
  "chrono",
  "clap",
  "payam-core",
+ "tempfile",
  "tokio",
 ]
 
@@ -524,6 +525,7 @@ dependencies = [
 name = "payam-core"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "futures-util",
  "openssh-sftp-client",
  "tempfile",

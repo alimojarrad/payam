@@ -10,7 +10,7 @@ Scope and design are in [proposal.md](proposal.md).
 |---|---|---|
 | 0. Foundation | Project builds, tests run, CI is set up | Done |
 | 1. Connect and list | List a remote folder from the command line | Works on a real server; hardware key login still to try |
-| 2. Safe file transfer | Upload, download and resume one file | Not started |
+| 2. Safe file transfer | Upload, download and resume one file | Works on a real server; resume tested only locally |
 | 3. Folders, queue and speed | Many files, measured against `sftp` | Not started |
 | 4. File browser | First version of the GTK4 app | Not started |
 | 5. Terminal and hosts | Host list and terminal on the shared login | Not started |
@@ -38,12 +38,12 @@ Scope and design are in [proposal.md](proposal.md).
 
 ## Phase 2: Safe file transfer
 
-- [ ] Download and upload one file, with progress and cancel
-- [ ] Temporary name first, then rename over the destination
-- [ ] Resume after a lost connection, only if the source is unchanged
-- [ ] Symbolic links, permissions and read-only folders handled
-- [ ] Conflict choices: overwrite, skip, rename, keep the newer
-- [ ] Tests that cut the connection and kill the app during a transfer
+- [x] Download and upload one file, with progress and cancel
+- [x] Temporary name first, then rename over the destination
+- [x] Resume after a lost connection, only if the source is unchanged
+- [x] Symbolic links, permissions and read-only folders handled
+- [x] Conflict choices: overwrite, skip, rename, keep the newer
+- [x] Tests that cut the connection and kill the app during a transfer
 
 **Done when** no test can leave a damaged file under the final name.
 

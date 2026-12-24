@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use payam_core::ConnectOptions;
+use payam_core::{ConnectOptions, Connection, SftpSession};
 use tempfile::TempDir;
 
 pub struct TestServer {
@@ -141,6 +141,40 @@ impl TestServer {
     #[allow(dead_code)] // Not every test file uses it.
     pub fn logins(&self) -> usize {
         self.log().matches("Accepted publickey").count()
+    }
+
+    #[allow(dead_code)]
+    pub async fn session(&self) -> (Connection, SftpSession) {
+        let connection = Connection::open("good", self.options()).await.unwrap();
+        let sftp = connection.sftp().await.unwrap();
+        (connection, sftp)
+    }
+
+    /// Breaks every connection, as a network failure would. The server keeps
+    /// accepting new ones.
+    #[allow(dead_code)]
+    pub fn cut_connections(&self) {
+        let parents: Vec<(u32, u32)> = fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let id = entry.file_name().to_str()?.parse().ok()?;
+                let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+                // The program name, in brackets, may itself contain spaces.
+                let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+                Some((id, parent.parse().ok()?))
+            })
+            .collect();
+        let mut family = vec![self.process.id()];
+        let mut next = 0;
+        while next < family.len() {
+            let parent = family[next];
+            family.extend(parents.iter().filter(|p| p.1 == parent).map(|p| p.0));
+            next += 1;
+        }
+        assert!(family.len() > 1, "there is no connection to cut");
+        let ids = family[1..].iter().map(u32::to_string);
+        Command::new("kill").arg("-9").args(ids).status().unwrap();
     }
 
     fn log(&self) -> String {

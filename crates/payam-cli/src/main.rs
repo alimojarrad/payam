@@ -1,10 +1,15 @@
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use chrono::{DateTime, Local};
-use clap::{Parser, Subcommand};
-use payam_core::{ConnectOptions, Connection, Entry, FileKind};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use payam_core::{
+    ConnectOptions, Connection, Entry, Error, FileKind, OnConflict, Outcome, Progress,
+    TransferOptions, Warning,
+};
 
 /// Test Payam's transfer engine from the command line.
 #[derive(Parser)]
@@ -29,6 +34,66 @@ enum Command {
         #[arg(short, long)]
         all: bool,
     },
+    /// Download a file; run it again to resume an interrupted download
+    Get {
+        /// HOST:PATH
+        source: String,
+
+        /// File or folder to download to
+        #[arg(default_value = ".")]
+        target: PathBuf,
+
+        #[command(flatten)]
+        options: CopyOptions,
+    },
+    /// Upload a file; run it again to resume an interrupted upload
+    Put {
+        source: PathBuf,
+
+        /// HOST or HOST:PATH; without a path, uploads to your home folder
+        target: String,
+
+        #[command(flatten)]
+        options: CopyOptions,
+    },
+}
+
+#[derive(Args)]
+struct CopyOptions {
+    /// What to do if the file already exists
+    #[arg(long, value_enum, default_value = "fail", value_name = "ACTION")]
+    if_exists: IfExists,
+
+    /// If the folder allows no new files, write directly into the existing
+    /// file; an interruption then leaves it damaged
+    #[arg(long)]
+    in_place: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum IfExists {
+    Fail,
+    Overwrite,
+    Skip,
+    /// Keep both, adding a number to the new name
+    Rename,
+    /// Overwrite only if the source is newer
+    Newer,
+}
+
+impl From<CopyOptions> for TransferOptions {
+    fn from(options: CopyOptions) -> Self {
+        Self {
+            on_conflict: match options.if_exists {
+                IfExists::Fail => OnConflict::Fail,
+                IfExists::Overwrite => OnConflict::Overwrite,
+                IfExists::Skip => OnConflict::Skip,
+                IfExists::Rename => OnConflict::Rename,
+                IfExists::Newer => OnConflict::KeepNewer,
+            },
+            allow_in_place: options.in_place,
+        }
+    }
 }
 
 #[tokio::main]
@@ -42,13 +107,13 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
-    let options = ConnectOptions {
+    let connect = ConnectOptions {
         config_file: cli.ssh_config,
     };
     match cli.command {
         Command::Ls { target, all } => {
             let (host, path) = split_target(&target);
-            let connection = Connection::open(host, options).await?;
+            let connection = Connection::open(host, connect).await?;
             let mut entries = connection.sftp().await?.list(Path::new(path)).await?;
             if !all {
                 entries.retain(|entry| !is_hidden(&entry.name));
@@ -65,7 +130,141 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Command::Get {
+            source,
+            mut target,
+            options,
+        } => {
+            let (host, path) = split_target(&source);
+            let remote = Path::new(path);
+            let name = remote.file_name().context("name a file to download")?;
+            if target.is_dir() || ends_with_slash(target.as_os_str()) {
+                target.push(name);
+            }
+            let connection = Connection::open(host, connect).await?;
+            let sftp = connection.sftp().await?;
+            let mut meter = Meter::new();
+            let result = sftp
+                .download(remote, &target, &options.into(), |p| meter.show(p))
+                .await;
+            meter.clear();
+            report(result)
+        }
+        Command::Put {
+            source,
+            target,
+            options,
+        } => {
+            let (host, path) = split_target(&target);
+            let mut remote = PathBuf::from(path);
+            let name = source.file_name().context("name a file to upload")?;
+            let connection = Connection::open(host, connect).await?;
+            let sftp = connection.sftp().await?;
+            if ends_with_slash(remote.as_os_str()) || sftp.is_folder(&remote).await? {
+                remote.push(name);
+            }
+            let mut meter = Meter::new();
+            let result = sftp
+                .upload(&source, &remote, &options.into(), |p| meter.show(p))
+                .await;
+            meter.clear();
+            report(result)
+        }
     }
+}
+
+/// `new/` names a folder even if it does not exist.
+fn ends_with_slash(path: &OsStr) -> bool {
+    path.as_encoded_bytes().ends_with(b"/")
+}
+
+fn report(result: Result<Outcome, Error>) -> anyhow::Result<()> {
+    let hint = match &result {
+        Err(Error::AlreadyExists { .. }) => "choose what to do with --if-exists",
+        Err(Error::FolderNotWritable { .. }) => {
+            "to replace an existing file anyway, use --if-exists overwrite --in-place"
+        }
+        _ => "",
+    };
+    let outcome = match result {
+        Err(error) if !hint.is_empty() => anyhow::bail!("{error}; {hint}"),
+        result => result?,
+    };
+    match outcome {
+        Outcome::Skipped => eprintln!("Skipped: the file already exists"),
+        Outcome::Copied {
+            path,
+            resumed_from,
+            warnings,
+        } => {
+            let path = printable(path.as_os_str());
+            if resumed_from > 0 {
+                eprintln!("Copied to {path}, resumed from {}", size(resumed_from));
+            } else {
+                eprintln!("Copied to {path}");
+            }
+            for warning in warnings {
+                let text = match warning {
+                    Warning::OwnerChanged => "the file now has a different owner or group",
+                    Warning::PermissionsNotSet => "the permissions could not be set",
+                    Warning::ModifiedTimeNotSet => "the modification time could not be set",
+                    _ => "some details of the file could not be kept",
+                };
+                eprintln!("Warning: {text}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Shows progress on the terminal, if there is one.
+struct Meter {
+    enabled: bool,
+    /// When the transfer started, and how much was already there.
+    start: Option<(Instant, u64)>,
+    last: Option<Instant>,
+}
+
+impl Meter {
+    fn new() -> Self {
+        Self {
+            enabled: std::io::stderr().is_terminal(),
+            start: None,
+            last: None,
+        }
+    }
+
+    fn show(&mut self, Progress { done, total }: Progress) {
+        let now = Instant::now();
+        let recently = |last| now - last < Duration::from_millis(100);
+        if !self.enabled || self.last.is_some_and(recently) {
+            return;
+        }
+        self.last = Some(now);
+        let (start, already) = *self.start.get_or_insert((now, done));
+        let speed = (done - already) as f64 / (now - start).as_secs_f64().max(0.001);
+        let percent = (done * 100).checked_div(total).unwrap_or(100);
+        let (done, total, speed) = (size(done), size(total), size(speed as u64));
+        eprint!("\r\x1b[K{percent:>3}%  {done} of {total}  {speed}/s");
+    }
+
+    fn clear(&self) {
+        if self.last.is_some() {
+            eprint!("\r\x1b[K");
+        }
+    }
+}
+
+fn size(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    for unit in ["B", "KiB", "MiB"] {
+        if value < 1024.0 {
+            let decimals = if unit == "B" { 0 } else { 1 };
+            return format!("{value:.decimals$} {unit}");
+        }
+        value /= 1024.0;
+    }
+    format!("{value:.1} GiB")
 }
 
 /// Splits `host:path`. IPv6 addresses must be in brackets: `[::1]:path`.
@@ -127,6 +326,13 @@ mod tests {
     fn names_starting_with_a_dot_are_hidden() {
         assert!(is_hidden(OsStr::new(".env")));
         assert!(!is_hidden(OsStr::new("notes.txt")));
+    }
+
+    #[test]
+    fn sizes_are_readable() {
+        assert_eq!(size(1023), "1023 B");
+        assert_eq!(size(1536), "1.5 KiB");
+        assert_eq!(size(5 << 30), "5.0 GiB");
     }
 
     #[test]

@@ -89,7 +89,7 @@ impl Connection {
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
         match Sftp::new(stdin, stdout, SftpOptions::new()).await {
-            Ok(sftp) => Ok(SftpSession::new(sftp, child)),
+            Ok(sftp) => Ok(SftpSession::new(sftp, self.host.clone(), child)),
             Err(error) => {
                 // Let ssh finish writing its own, more useful, explanation.
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;

@@ -7,13 +7,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::time::{Duration, SystemTime};
 
 use common::TestServer;
-use payam_core::{Connection, Entry, Error, FileKind, SftpSession};
-
-async fn session(server: &TestServer) -> (Connection, SftpSession) {
-    let connection = Connection::open("good", server.options()).await.unwrap();
-    let sftp = connection.sftp().await.unwrap();
-    (connection, sftp)
-}
+use payam_core::{Entry, Error, FileKind};
 
 fn find<'a>(entries: &'a [Entry], name: &str) -> &'a Entry {
     entries.iter().find(|entry| entry.name == name).unwrap()
@@ -35,7 +29,7 @@ async fn lists_files_with_their_details() {
     symlink("missing", folder.join("link")).unwrap();
     fs::write(folder.join(".hidden"), "").unwrap();
 
-    let (_connection, sftp) = session(&server).await;
+    let (_connection, sftp) = server.session().await;
     let entries = sftp.list(&folder).await.unwrap();
 
     assert_eq!(entries.len(), 4);
@@ -68,7 +62,7 @@ async fn keeps_unusual_names_intact() {
         fs::write(folder.join(OsStr::from_bytes(name)), "").unwrap();
     }
 
-    let (_connection, sftp) = session(&server).await;
+    let (_connection, sftp) = server.session().await;
     let entries = sftp.list(&folder).await.unwrap();
 
     assert_eq!(entries.len(), names.len());
@@ -85,7 +79,7 @@ async fn lists_folders_larger_than_one_reply() {
         fs::write(folder.join(number.to_string()), "").unwrap();
     }
 
-    let (_connection, sftp) = session(&server).await;
+    let (_connection, sftp) = server.session().await;
     assert_eq!(sftp.list(&folder).await.unwrap().len(), 2_000);
 }
 
@@ -93,7 +87,7 @@ async fn lists_folders_larger_than_one_reply() {
 async fn missing_folder_is_an_error_and_the_session_survives() {
     let server = TestServer::start();
     let folder = server.folder();
-    let (_connection, sftp) = session(&server).await;
+    let (_connection, sftp) = server.session().await;
 
     let missing = folder.join("missing");
     match sftp.list(&missing).await {
