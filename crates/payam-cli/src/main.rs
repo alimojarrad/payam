@@ -109,6 +109,7 @@ async fn main() -> anyhow::Result<()> {
 async fn run(cli: Cli) -> anyhow::Result<()> {
     let connect = ConnectOptions {
         config_file: cli.ssh_config,
+        prompt_handler: None,
     };
     match cli.command {
         Command::Ls { target, all } => {
@@ -116,7 +117,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let connection = Connection::open(host, connect).await?;
             let mut entries = connection.sftp().await?.list(Path::new(path)).await?;
             if !all {
-                entries.retain(|entry| !is_hidden(&entry.name));
+                entries.retain(|entry| !entry.is_hidden());
             }
             entries.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -277,10 +278,6 @@ fn split_target(target: &str) -> (&str, &str) {
     (host, if path.is_empty() { "." } else { path })
 }
 
-fn is_hidden(name: &OsStr) -> bool {
-    name.as_encoded_bytes().starts_with(b".")
-}
-
 fn format_entry(entry: &Entry) -> String {
     let kind = match entry.kind {
         FileKind::File => '-',
@@ -320,12 +317,6 @@ mod tests {
         assert_eq!(split_target("web:a:b"), ("web", "a:b"));
         assert_eq!(split_target("[::1]:/tmp"), ("::1", "/tmp"));
         assert_eq!(split_target("web:/a]b:c"), ("web", "/a]b:c"));
-    }
-
-    #[test]
-    fn names_starting_with_a_dot_are_hidden() {
-        assert!(is_hidden(OsStr::new(".env")));
-        assert!(!is_hidden(OsStr::new("notes.txt")));
     }
 
     #[test]

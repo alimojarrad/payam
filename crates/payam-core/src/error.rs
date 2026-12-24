@@ -9,6 +9,9 @@ pub enum Error {
     #[error("could not create a private folder for the connection")]
     ControlDir(#[source] std::io::Error),
 
+    #[error("the login was cancelled")]
+    Cancelled,
+
     /// `reason` is what ssh itself reported.
     #[error("could not connect to {host}: {reason}")]
     Connect { host: String, reason: String },
@@ -21,7 +24,7 @@ pub enum Error {
     List {
         path: PathBuf,
         #[source]
-        source: openssh_sftp_client::Error,
+        source: std::io::Error,
     },
 
     #[error("could not read {}", path.display())]

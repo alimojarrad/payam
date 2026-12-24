@@ -8,9 +8,11 @@ mod connection;
 mod error;
 mod listing;
 mod place;
+mod prompt;
 mod transfer;
 
 pub use connection::{ConnectOptions, Connection};
 pub use error::Error;
 pub use listing::{Entry, FileKind, SftpSession};
+pub use prompt::{Prompt, PromptHandler, PromptKind, run_prompt_helper};
 pub use transfer::{OnConflict, Outcome, Progress, TransferOptions, Warning};

@@ -7,7 +7,8 @@ use openssh_sftp_client::{Sftp, SftpOptions};
 use tempfile::TempDir;
 use tokio::process::Command;
 
-use crate::{Error, SftpSession};
+use crate::prompt::PromptServer;
+use crate::{Error, PromptHandler, SftpSession};
 
 /// If Payam is killed, the login closes by itself after this many idle seconds.
 const ORPHAN_TIMEOUT_SECS: u32 = 15;
@@ -16,6 +17,8 @@ const ORPHAN_TIMEOUT_SECS: u32 = 15;
 pub struct ConnectOptions {
     /// Use this SSH configuration file instead of the default ones.
     pub config_file: Option<PathBuf>,
+    /// Who answers questions; without one, `ssh` asks on the terminal.
+    pub prompt_handler: Option<PromptHandler>,
 }
 
 /// A login to one host. Every session opened from it shares that login.
@@ -31,7 +34,8 @@ pub struct Connection {
 impl Connection {
     /// Logs in to `host`, which can be anything `ssh` accepts as a destination.
     ///
-    /// `ssh` asks for passwords and new host keys on the controlling terminal.
+    /// Passwords and new host keys are asked for as set in the options. To
+    /// cancel, drop the future.
     pub async fn open(host: &str, options: ConnectOptions) -> Result<Self, Error> {
         let connection = Self {
             host: host.to_owned(),
@@ -40,9 +44,16 @@ impl Connection {
         };
         let log = connection.dir.path().join("login.log");
 
+        let handler = connection.options.prompt_handler.as_ref();
+        let prompts = handler
+            .map(|handler| PromptServer::start(handler, connection.dir.path()))
+            .transpose()
+            .map_err(Error::ControlDir)?;
+
         // With -f, ssh goes to the background only after logging in, so its
         // exit status tells us whether the login worked.
-        let status = Command::from(connection.ssh())
+        let mut login = Command::from(connection.ssh());
+        login
             .args(["-M", "-N", "-f", "-E"])
             .arg(&log)
             .arg("-o")
@@ -51,10 +62,19 @@ impl Connection {
             .arg(host)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .kill_on_drop(true)
-            .status()
-            .await
-            .map_err(Error::SshNotRunnable)?;
+            .kill_on_drop(true);
+        let status = match &prompts {
+            None => login.status().await,
+            Some(prompts) => {
+                login.envs(prompts.environment());
+                tokio::select! {
+                    status = login.status() => status,
+                    // Without an answer ssh would only ask again.
+                    () = prompts.run() => return Err(Error::Cancelled),
+                }
+            }
+        }
+        .map_err(Error::SshNotRunnable)?;
 
         if status.success() {
             Ok(connection)

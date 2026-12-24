@@ -229,7 +229,7 @@ impl Place for Local {
 }
 
 /// Lets callers treat local and remote failures alike.
-fn io_error(error: SftpError) -> io::Error {
+pub(crate) fn io_error(error: SftpError) -> io::Error {
     let kind = match &error {
         SftpError::SftpError(code, message) => match code {
             SftpErrorKind::NoSuchFile => return io::ErrorKind::NotFound.into(),
@@ -243,10 +243,7 @@ fn io_error(error: SftpError) -> io::Error {
         SftpError::UnsupportedExtension(_) => io::ErrorKind::Unsupported,
         // What remains are failures of the session itself.
         _ => {
-            return io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                format!("the connection was lost ({error})"),
-            );
+            return io::Error::new(io::ErrorKind::ConnectionAborted, "the connection was lost");
         }
     };
     io::Error::new(kind, error)

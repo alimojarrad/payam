@@ -46,6 +46,8 @@ async fn lists_files_with_their_details() {
     assert_eq!(find(&entries, "photos").kind, FileKind::Directory);
     assert_eq!(find(&entries, "link").kind, FileKind::Symlink);
     assert_eq!(find(&entries, ".hidden").size, Some(0));
+    let hidden = entries.iter().filter(|entry| entry.is_hidden());
+    assert_eq!(hidden.count(), 1);
 }
 
 #[tokio::test]

@@ -1,0 +1,52 @@
+mod prompts;
+mod window;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use adw::prelude::*;
+use clap::Parser;
+
+const APP_ID: &str = "io.github.alimojarrad.Payam";
+
+/// Transfer files over SSH.
+#[derive(Parser)]
+#[command(name = "payam", version)]
+struct Cli {
+    /// Use this SSH configuration file
+    #[arg(short = 'F', long, value_name = "FILE")]
+    ssh_config: Option<PathBuf>,
+
+    /// Connect to this host right away
+    host: Option<String>,
+}
+
+fn main() -> ExitCode {
+    // ssh starts this program again to ask for a password.
+    if let Some(code) = payam_core::run_prompt_helper() {
+        return code;
+    }
+    let cli = Cli::parse();
+
+    // Network and disk work runs here, so that the window never freezes.
+    let runtime = tokio::runtime::Runtime::new().expect("threads can be started");
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    let handle = runtime.handle().clone();
+    app.connect_activate(move |app| {
+        window::open(
+            app,
+            handle.clone(),
+            cli.ssh_config.clone(),
+            cli.host.as_deref(),
+        );
+    });
+    let code = app.run_with_args::<&str>(&[]);
+
+    // Gives a login that is still open the time to close.
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    ExitCode::from(code.get())
+}

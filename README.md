@@ -2,13 +2,22 @@
 
 A file transfer app for Linux, built on SSH, with a terminal attached.
 
-**Early development.** So far there is only a command-line tool that lists
-remote folders and copies single files. See the [proposal](proposal.md) for the plan and
+**Early development.** So far there is a command-line tool that lists
+remote folders and copies single files, and a first window that browses them. See the [proposal](proposal.md) for the plan and
 [PHASES.md](PHASES.md) for progress.
 
 ## Try it
 
-You need Rust 1.85 or later and the OpenSSH client.
+You need Rust 1.85 or later and the OpenSSH client, version 8.4 or later. The
+app also needs GTK 4.14 and libadwaita 1.5 or later, with their development
+files: `gtk4-devel libadwaita-devel` on Fedora, `libgtk-4-dev libadwaita-1-dev`
+on Debian and Ubuntu.
+
+```
+cargo run -p payam-gui
+```
+
+The command-line tool can do more for now:
 
 ```
 cargo run -p payam-cli -- ls myserver:/var/log

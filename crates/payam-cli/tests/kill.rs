@@ -41,9 +41,13 @@ fn kill_and_resume(upload: bool) {
     file.set_modified(hour_ago).unwrap();
     fs::write(&target, "old").unwrap();
 
+    // A killed program cannot remove its login folder, so keep it out of the
+    // user's own.
+    let runtime = tempfile::tempdir().unwrap();
     let command = || {
         let (source, target) = (source.to_str().unwrap(), target.to_str().unwrap());
         let mut command = Command::new(env!("CARGO_BIN_EXE_payam-cli"));
+        command.env("XDG_RUNTIME_DIR", runtime.path());
         command.arg("-F").arg(server.options().config_file.unwrap());
         match upload {
             true => command.args(["put", source, &format!("good:{target}")]),

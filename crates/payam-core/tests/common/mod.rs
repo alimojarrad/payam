@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 use payam_core::{ConnectOptions, Connection, SftpSession};
 use tempfile::TempDir;
 
+/// Protects the key of the host `asks-everything`.
+pub const PASSPHRASE: &str = "open sesame";
+
 pub struct TestServer {
     dir: TempDir,
     process: Child,
@@ -34,9 +37,14 @@ impl TestServer {
     fn try_start(extra: &str) -> Option<Self> {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_str().unwrap().to_owned();
-        for key in ["host_key", "user_key", "wrong_key"] {
+        for (key, passphrase) in [
+            ("host_key", ""),
+            ("user_key", ""),
+            ("wrong_key", ""),
+            ("locked_key", PASSPHRASE),
+        ] {
             let status = Command::new("ssh-keygen")
-                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .args(["-q", "-t", "ed25519", "-N", passphrase, "-f"])
                 .arg(dir.path().join(key))
                 .status()
                 .expect("ssh-keygen is needed to run the tests");
@@ -48,7 +56,9 @@ impl TestServer {
             .unwrap()
             .port();
 
-        fs::copy(dir.path().join("user_key.pub"), dir.path().join("allowed")).unwrap();
+        let public = |key: &str| fs::read_to_string(dir.path().join(key)).unwrap();
+        let allowed = public("user_key.pub") + &public("locked_key.pub");
+        fs::write(dir.path().join("allowed"), allowed).unwrap();
         let host_key = fs::read_to_string(dir.path().join("host_key.pub")).unwrap();
         fs::write(
             dir.path().join("known_hosts"),
@@ -89,6 +99,11 @@ impl TestServer {
                  Host unknown-host\n\
                  IdentityFile {root}/user_key\n\
                  UserKnownHostsFile {root}/empty\n\
+                 Host asks-everything\n\
+                 IdentityFile {root}/locked_key\n\
+                 UserKnownHostsFile {root}/new_hosts\n\
+                 StrictHostKeyChecking ask\n\
+                 BatchMode no\n\
                  Host *\n\
                  GlobalKnownHostsFile /dev/null\n\
                  {common}"
@@ -127,10 +142,12 @@ impl TestServer {
     pub fn options(&self) -> ConnectOptions {
         ConnectOptions {
             config_file: Some(self.dir.path().join("ssh_config")),
+            prompt_handler: None,
         }
     }
 
     /// An empty folder that the server can read.
+    #[allow(dead_code)]
     pub fn folder(&self) -> PathBuf {
         let path = self.dir.path().join("files");
         fs::create_dir_all(&path).unwrap();
