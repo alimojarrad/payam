@@ -2,6 +2,7 @@
 
 mod changes;
 mod drag;
+mod hosts;
 mod search;
 
 use std::cell::{Cell, RefCell};
@@ -15,6 +16,7 @@ use gtk::{gio, glib};
 use payam_core::{Entry, Error, FileKind};
 
 pub use self::drag::Dropped;
+use self::hosts::Hosts;
 use self::search::{Search, simplify};
 use crate::location::{Context, Location};
 
@@ -33,6 +35,9 @@ pub struct Pane {
     pub widget: adw::ToastOverlay,
     pages: gtk::Stack,
     host: adw::EntryRow,
+    /// What the last login was for, also if it failed.
+    last_host: RefCell<String>,
+    hosts: Hosts,
     connect: gtk::Button,
     failure: gtk::Label,
     name: gtk::Label,
@@ -71,7 +76,8 @@ pub struct Pane {
 impl Pane {
     /// `copy_icon` points to the other pane.
     pub fn new(context: Rc<Context>, copy_icon: &str) -> Rc<Self> {
-        let (choose_page, host, connect, this_computer, failure) = choose_page();
+        let hosts = Hosts::new();
+        let (choose_page, host, connect, this_computer, failure) = choose_page(&hosts.widget);
         let (connecting_page, cancel) = connecting_page();
 
         let name = gtk::Label::builder()
@@ -137,6 +143,8 @@ impl Pane {
             widget,
             pages,
             host,
+            last_host: RefCell::default(),
+            hosts,
             connect,
             failure,
             name,
@@ -214,6 +222,7 @@ impl Pane {
         this.add_actions();
         this.add_columns();
         this.add_search();
+        this.add_hosts();
         drag::add_to_page(&this, &browse_page);
         this
     }
@@ -334,6 +343,8 @@ impl Pane {
         if host.is_empty() {
             return;
         }
+        self.last_host.replace(host.clone());
+        self.filter_hosts();
         self.failure.set_visible(false);
         self.pages.set_visible_child_name(CONNECTING);
 
@@ -637,7 +648,9 @@ fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
         .build()
 }
 
-fn choose_page() -> (
+fn choose_page(
+    hosts: &adw::PreferencesGroup,
+) -> (
     gtk::Widget,
     adw::EntryRow,
     gtk::Button,
@@ -652,14 +665,12 @@ fn choose_page() -> (
     group.add(&host);
     let connect = gtk::Button::builder()
         .label("Connect")
-        .halign(gtk::Align::Center)
         .sensitive(false)
         .css_classes(["pill", "suggested-action"])
         .build();
     let this_computer = gtk::Button::builder()
         .label("Browse This Computer")
-        .halign(gtk::Align::Center)
-        .css_classes(["flat"])
+        .css_classes(["pill"])
         .build();
     let failure = gtk::Label::builder()
         .wrap(true)
@@ -671,10 +682,15 @@ fn choose_page() -> (
     let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
     content.append(&group);
     content.append(&failure);
-    content.append(&connect);
-    content.append(&this_computer);
+    let buttons = gtk::Box::builder()
+        .spacing(12)
+        .halign(gtk::Align::Center)
+        .build();
+    buttons.append(&connect);
+    buttons.append(&this_computer);
+    content.append(&buttons);
+    content.append(hosts);
     let page = adw::StatusPage::builder()
-        .icon_name("network-server-symbolic")
         .css_classes(["compact"])
         .title("Connect to a Server")
         .description("A name from your SSH configuration, or user@host")

@@ -7,6 +7,7 @@
 mod changes;
 mod connection;
 mod error;
+mod hosts;
 mod listing;
 pub mod local;
 mod place;
@@ -18,6 +19,7 @@ mod transfer;
 
 pub use connection::{ConnectOptions, Connection};
 pub use error::Error;
+pub use hosts::configured_hosts;
 pub use listing::{Entry, FileKind, SftpSession};
 pub use prompt::{Prompt, PromptHandler, PromptKind, run_prompt_helper};
 pub use queue::{Direction, Failure, JobId, JobState, JobStatus, Queue, SharedConnection};

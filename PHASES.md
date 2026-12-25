@@ -13,7 +13,7 @@ Scope and design are in [proposal.md](proposal.md).
 | 2. Safe file transfer | Upload, download and resume one file | Works on a real server; resume tested only locally |
 | 3. Folders, queue and speed | Many files, measured against `sftp` | Done; see [BENCHMARKS.md](BENCHMARKS.md) |
 | 4. File browser | First version of the GTK4 app | In progress |
-| 5. Terminal and hosts | Host list and terminal on the shared login | Not started |
+| 5. Terminal and hosts | Host list and terminal on the shared login | In progress |
 | 6. Version 1.0 | Remaining features, packaging, documentation | Not started |
 
 ## Phase 0: Foundation
@@ -79,7 +79,7 @@ Started before phase 3, to try the app and its login prompts early.
 
 ## Phase 5: Terminal and hosts
 
-- [ ] Host list from `~/.ssh/config`, including `Include`, with search
+- [x] Host list from `~/.ssh/config`, including `Include`, with search
 - [ ] Terminal tabs that reuse the file pane's login
 - [ ] Reconnect after a lost connection
 - [ ] Last folder remembered for each host

@@ -18,6 +18,8 @@ on Debian and Ubuntu.
 cargo run -p payam-gui
 ```
 
+The hosts from your `~/.ssh/config` are listed; type to search them.
+
 Drag a file or folder to the other pane to copy it, or select it and press
 Ctrl+Enter. You can also drop files from your file manager.
 To find something in the open folder, just start typing. The back button on the

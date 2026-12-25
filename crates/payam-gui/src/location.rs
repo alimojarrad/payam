@@ -8,7 +8,8 @@ use std::sync::{Arc, Weak};
 
 use gtk::prelude::*;
 use payam_core::{
-    ConnectOptions, Connection, Direction, Entry, Error, PromptHandler, SftpSession, local,
+    ConnectOptions, Connection, Direction, Entry, Error, PromptHandler, SftpSession,
+    configured_hosts, local,
 };
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -30,6 +31,12 @@ impl Context {
             ssh_config,
             logins: RefCell::default(),
         }
+    }
+
+    /// The names of hosts in the SSH configuration.
+    pub async fn hosts(&self) -> Vec<String> {
+        self.in_background(configured_hosts(self.ssh_config.clone()))
+            .await
     }
 
     fn login(&self, host: &str) -> Option<Arc<Login>> {
