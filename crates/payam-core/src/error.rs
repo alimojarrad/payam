@@ -41,6 +41,15 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// `action` completes the sentence "could not …".
+    #[error("could not {action} {}", path.display())]
+    Change {
+        action: &'static str,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
     /// Only regular files can be copied or replaced.
     #[error("{} is not a regular file", path.display())]
     NotAFile { path: PathBuf },

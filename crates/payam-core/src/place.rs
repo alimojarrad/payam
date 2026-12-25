@@ -389,7 +389,13 @@ impl Place for Sftp {
         let mut fs = self.fs();
         // The library's rename may replace files; a hard link never does.
         if self.support_hardlink() && fs.hard_link(from, to).await.is_ok() {
-            fs.remove_file(from).await.map_err(io_error)?;
+            if let Err(error) = fs.remove_file(from).await.map_err(io_error) {
+                // Not allowed to delete the old name, so undo the new one.
+                if error.kind() == io::ErrorKind::PermissionDenied {
+                    let _ = fs.remove_file(to).await;
+                }
+                return Err(error);
+            }
             return Ok(true);
         }
         // Some file systems have no hard links. Checking first leaves a short

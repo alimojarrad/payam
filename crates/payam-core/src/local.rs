@@ -1,9 +1,12 @@
 //! Files on this computer, with the same operations as an
 //! [`SftpSession`](crate::SftpSession).
 
+use std::fs::Permissions;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::changes::{already_exists, change_error};
 use crate::place::{Local, Place, blocking, local_info};
 use crate::transfer::{copy_file, read_error};
 use crate::{Entry, Error, FileKind, Outcome, Progress, TransferOptions};
@@ -62,4 +65,51 @@ pub async fn copy(
 ) -> Result<Outcome, Error> {
     let source = std::path::absolute(source).map_err(|e| read_error(source, e))?;
     copy_file((&Local, b"", &source), (&Local, target), options, progress).await
+}
+
+/// Gives a file or folder a new path. Fails if the path is taken.
+pub async fn rename(from: &Path, to: &Path) -> Result<(), Error> {
+    let failed = |e| change_error("rename", from, e);
+    let info = Local.info(from, false).await.map_err(failed)?;
+    if info.is_some_and(|info| info.kind == FileKind::Directory) {
+        // Renaming a folder cannot replace a file or a folder with content.
+        if Local.info(to, false).await.map_err(failed)?.is_some() {
+            return Err(already_exists(to));
+        }
+        let (old, new) = (from.to_owned(), to.to_owned());
+        let renamed = blocking(move || std::fs::rename(old, new)).await;
+        return renamed.map_err(failed);
+    }
+    match Local.move_to_new(from, to).await.map_err(failed)? {
+        true => Ok(()),
+        false => Err(already_exists(to)),
+    }
+}
+
+pub async fn create_folder(path: &Path) -> Result<(), Error> {
+    let target = path.to_owned();
+    let created = blocking(move || std::fs::create_dir(target)).await;
+    created.map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => already_exists(path),
+        _ => change_error("create", path, e),
+    })
+}
+
+/// Sets the permission bits, such as `0o644`. Follows links.
+pub async fn set_mode(path: &Path, mode: u32) -> Result<(), Error> {
+    let target = path.to_owned();
+    let mode = Permissions::from_mode(mode & 0o7777);
+    let result = blocking(move || std::fs::set_permissions(target, mode)).await;
+    result.map_err(|e| change_error("change the permissions of", path, e))
+}
+
+/// Deletes a file, or a folder with everything in it. Links are deleted, not
+/// followed.
+pub async fn delete(path: &Path) -> Result<(), Error> {
+    let target = path.to_owned();
+    let deleted = blocking(move || match std::fs::symlink_metadata(&target)?.is_dir() {
+        true => std::fs::remove_dir_all(target),
+        false => std::fs::remove_file(target),
+    });
+    deleted.await.map_err(|e| change_error("delete", path, e))
 }

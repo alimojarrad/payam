@@ -19,6 +19,7 @@ cargo run -p payam-gui
 ```
 
 Select a file and press Ctrl+Enter to copy it to the other pane.
+Right-click it to rename it, delete it or change its permissions.
 
 The command-line tool works without a window:
 

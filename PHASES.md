@@ -67,7 +67,7 @@ queue exists, the app copies one file at a time.
 - [x] Copy single files, with progress, cancel and conflict choices
 - [ ] Transfer queue view (needs phase 3)
 - [x] Password, passphrase and host key prompts in the app
-- [ ] Rename, delete, create folder, change permissions
+- [x] Rename, delete, create folder, change permissions
 - [ ] Drag and drop, including with the desktop's file manager (folders need
       phase 3)
 - [ ] Folders with 50,000 entries stay smooth

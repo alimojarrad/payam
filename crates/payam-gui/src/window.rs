@@ -57,6 +57,8 @@ impl Window {
             Pane::new(context.clone(), "go-next-symbolic"),
             Pane::new(context.clone(), "go-previous-symbolic"),
         ];
+        panes[0].set_other(&panes[1]);
+        panes[1].set_other(&panes[0]);
         let hidden = gtk::ToggleButton::builder()
             .icon_name("view-reveal-symbolic")
             .tooltip_text("Show Hidden Files (Ctrl+H)")
@@ -163,7 +165,13 @@ impl Window {
             "A file is still being copied. If you stop now, you can copy it again later to continue."
                 .to_owned()
         });
-        let reasons: Vec<_> = connected.into_iter().chain(copying).collect();
+        let changing = self.panes.iter().any(|pane| pane.is_changing());
+        let changing = changing.then(|| "Files are still being changed.".to_owned());
+        let reasons: Vec<_> = connected
+            .into_iter()
+            .chain(copying)
+            .chain(changing)
+            .collect();
         (!reasons.is_empty()).then(|| reasons.join("\n\n"))
     }
 
@@ -218,8 +226,13 @@ impl Window {
                 Ok(Outcome::Copied { path, warnings, .. }) => {
                     this.bar.hide();
                     target_pane.tell(&copied(&path, &warnings));
+                    let folder = path.parent().unwrap_or(Path::new(""));
                     for pane in &this.panes {
-                        pane.file_added(&job.target_location, &path);
+                        // Leave the selection alone where the user is working.
+                        let is_target = Rc::ptr_eq(pane, &target_pane);
+                        let select = path.file_name().filter(|_| is_target && !pane.has_focus());
+                        let select = select.map(|name| name.to_owned());
+                        pane.refresh_if_showing(&job.target_location, folder, select);
                     }
                 }
                 Err(error) => {

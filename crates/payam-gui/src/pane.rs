@@ -1,9 +1,11 @@
 //! One half of the window: chooses a location and browses its folders.
 
+mod changes;
+
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use chrono::{DateTime, Local};
@@ -45,6 +47,10 @@ pub struct Pane {
     show_hidden: Cell<bool>,
     /// The login or listing under way. A new one replaces it.
     task: RefCell<Option<glib::JoinHandle<()>>>,
+    loading: Cell<bool>,
+    /// Whether files are being renamed, deleted and so on.
+    changing: Cell<bool>,
+    other: RefCell<Weak<Pane>>,
 }
 
 impl Pane {
@@ -67,6 +73,11 @@ impl Pane {
         let copy = icon_button(copy_icon, "Copy to the Other Pane (Ctrl+Enter)");
         let up = icon_button("go-up-symbolic", "Parent Folder (Alt+Up)");
         let refresh = icon_button("view-refresh-symbolic", "Refresh (F5)");
+        let menu = gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .tooltip_text("Change Files")
+            .menu_model(&changes::menu())
+            .build();
         let path = gtk::Entry::builder().hexpand(true).build();
         path.update_property(&[gtk::accessible::Property::Label("Folder")]);
 
@@ -78,7 +89,12 @@ impl Pane {
             .can_target(false)
             .visible(false)
             .build();
-        let top = bar(&[name.upcast_ref(), busy.upcast_ref(), leave.upcast_ref()]);
+        let top = bar(&[
+            name.upcast_ref(),
+            busy.upcast_ref(),
+            menu.upcast_ref(),
+            leave.upcast_ref(),
+        ]);
         let bottom = bar(&[
             up.upcast_ref(),
             refresh.upcast_ref(),
@@ -118,6 +134,9 @@ impl Pane {
             entries: RefCell::default(),
             show_hidden: Cell::new(false),
             task: RefCell::default(),
+            loading: Cell::new(false),
+            changing: Cell::new(false),
+            other: RefCell::default(),
         });
 
         let on_click = |button: &gtk::Button, action: fn(&Rc<Self>)| {
@@ -134,8 +153,7 @@ impl Pane {
         on_click(&this.leave, |this| this.leave());
         on_click(&this.up, Self::go_up);
         on_click(&refresh, |this| {
-            let folder = this.folder.borrow().clone();
-            this.go_to(folder, None);
+            this.refresh(None);
         });
 
         let weak = Rc::downgrade(&this);
@@ -167,6 +185,7 @@ impl Pane {
             ("<Control>Return", this.copy.upcast_ref()),
             ("<Control>KP_Enter", this.copy.upcast_ref()),
         ]);
+        this.add_actions();
         this
     }
 
@@ -193,6 +212,29 @@ impl Pane {
             controller.add_shortcut(gtk::Shortcut::new(trigger, Some(action)));
         }
         self.widget.add_controller(controller);
+    }
+
+    pub fn set_other(&self, other: &Rc<Self>) {
+        self.other.replace(Rc::downgrade(other));
+    }
+
+    pub fn is_changing(&self) -> bool {
+        self.changing.get()
+    }
+
+    pub fn has_focus(&self) -> bool {
+        let focus = self.widget.root().and_then(|root| root.focus());
+        focus.is_some_and(|focus| focus.is_ancestor(&self.widget))
+    }
+
+    fn set_loading(&self, loading: bool) {
+        self.loading.set(loading);
+        self.update_busy();
+    }
+
+    fn update_busy(&self) {
+        self.busy
+            .set_visible(self.loading.get() || self.changing.get());
     }
 
     /// Moves the focus here, unless the user is busy in the other pane.
@@ -303,7 +345,7 @@ impl Pane {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        self.busy.set_visible(false);
+        self.set_loading(false);
         self.location.take();
         self.entries.take();
         self.rows.remove_all();
@@ -333,12 +375,19 @@ impl Pane {
         self.go_to(target, None);
     }
 
+    /// Reads the folder again. Selects `select`, or else keeps the selection.
+    fn refresh(self: &Rc<Self>, select: Option<OsString>) {
+        let folder = self.folder.borrow().clone();
+        let select = select.or_else(|| Some(self.selected()?.name));
+        self.go_to(folder, select);
+    }
+
     /// Shows a folder and selects the file called `select`, if it is there.
     fn go_to(self: &Rc<Self>, folder: PathBuf, select: Option<OsString>) {
         let Some(location) = self.location.borrow().clone() else {
             return;
         };
-        self.busy.set_visible(true);
+        self.set_loading(true);
         let this = self.clone();
         self.start(async move {
             let listing = this.context.in_background(async move {
@@ -352,15 +401,22 @@ impl Pane {
                 Ok((folder, entries)) => this.show_folder(folder, entries, select.as_deref()),
                 Err(error) => this.report(&error),
             }
-            this.busy.set_visible(false);
+            this.set_loading(false);
         });
     }
 
     fn show_folder(&self, folder: PathBuf, entries: Vec<Entry>, select: Option<&OsStr>) {
         self.path.set_text(&folder.to_string_lossy());
         self.up.set_sensitive(folder.parent().is_some());
-        self.folder.replace(folder);
+        let old_folder = self.folder.replace(folder);
         self.entries.replace(entries);
+        // If the selected file is gone, its neighbour takes its place.
+        let fallback = match old_folder == *self.folder.borrow() {
+            true => self.selection.selected(),
+            false => 0,
+        };
+        let focus = self.list.root().and_then(|root| root.focus());
+        let had_focus = focus.is_some_and(|focus| focus.is_ancestor(&self.list));
         self.fill_list();
         let is_selected = |position: &u32| {
             let row = self.rows.item(*position);
@@ -368,10 +424,13 @@ impl Pane {
             row.is_some_and(|row| Some(row.borrow::<Entry>().name.as_os_str()) == select)
         };
         let selected = select.and_then(|_| (0..self.rows.n_items()).find(is_selected));
-        if self.rows.n_items() > 0 {
-            let position = selected.unwrap_or(0);
-            self.list
-                .scroll_to(position, None, gtk::ListScrollFlags::SELECT, None);
+        if let Some(last) = self.rows.n_items().checked_sub(1) {
+            let position = selected.unwrap_or(fallback).min(last);
+            let mut flags = gtk::ListScrollFlags::SELECT;
+            if had_focus {
+                flags |= gtk::ListScrollFlags::FOCUS;
+            }
+            self.list.scroll_to(position, None, flags, None);
         }
     }
 
@@ -388,15 +447,19 @@ impl Pane {
         Some(entry)
     }
 
-    /// Shows a new file, if its folder is still open here.
-    pub fn file_added(self: &Rc<Self>, location: &Location, path: &Path) {
-        let Some((here, folder)) = self.place() else {
+    /// Shows changes made to `folder`, if it is open here.
+    pub fn refresh_if_showing(
+        self: &Rc<Self>,
+        location: &Location,
+        folder: &Path,
+        select: Option<OsString>,
+    ) {
+        let Some((here, open)) = self.place() else {
             return;
         };
         // Don't replace a folder change that the user is waiting for.
-        let waiting = self.busy.is_visible();
-        if !waiting && here.is_same_as(location) && path.parent() == Some(&folder) {
-            self.go_to(folder, path.file_name().map(OsStr::to_owned));
+        if !self.loading.get() && here.is_same_as(location) && open == folder {
+            self.refresh(select);
         }
     }
 
@@ -440,13 +503,13 @@ impl Pane {
         let Some(location) = self.location.borrow().clone() else {
             return;
         };
-        self.busy.set_visible(true);
+        self.set_loading(true);
         let this = self.clone();
         self.start(async move {
             let link = path.clone();
             let check = async move { location.is_folder(&link).await };
             let result = this.context.in_background(check).await;
-            this.busy.set_visible(false);
+            this.set_loading(false);
             match result {
                 Ok(true) => this.go_to(path, None),
                 Ok(false) => {}
@@ -625,6 +688,20 @@ fn column(title: &str, with_icon: bool, text: fn(&Entry) -> String) -> gtk::Colu
         }
         cell.append(&label);
         list_item(item).set_child(Some(&cell));
+        let click = gtk::GestureClick::builder().button(3).build();
+        let item = list_item(item).downgrade();
+        click.connect_pressed(move |click, _, x, y| {
+            let (Some(cell), Some(item)) = (click.widget(), item.upgrade()) else {
+                return;
+            };
+            let point = gtk::graphene::Point::new(x as f32, y as f32);
+            let root = cell.root();
+            if let Some(point) = root.and_then(|root| cell.compute_point(&root, &point)) {
+                let row = (item.position(), f64::from(point.x()), f64::from(point.y()));
+                let _ = cell.activate_action("pane.menu", Some(&row.to_variant()));
+            }
+        });
+        cell.add_controller(click);
     });
     factory.connect_bind(move |_, item| {
         let item = list_item(item);

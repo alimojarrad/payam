@@ -167,6 +167,34 @@ impl Location {
             Self::Remote(remote) => remote.sftp.is_folder(path).await,
         }
     }
+
+    pub async fn rename(&self, from: &Path, to: &Path) -> Result<(), Error> {
+        match self {
+            Self::Local => local::rename(from, to).await,
+            Self::Remote(remote) => remote.sftp.rename(from, to).await,
+        }
+    }
+
+    pub async fn create_folder(&self, path: &Path) -> Result<(), Error> {
+        match self {
+            Self::Local => local::create_folder(path).await,
+            Self::Remote(remote) => remote.sftp.create_folder(path).await,
+        }
+    }
+
+    pub async fn set_mode(&self, path: &Path, mode: u32) -> Result<(), Error> {
+        match self {
+            Self::Local => local::set_mode(path, mode).await,
+            Self::Remote(remote) => remote.sftp.set_mode(path, mode).await,
+        }
+    }
+
+    pub async fn delete(&self, path: &Path) -> Result<(), Error> {
+        match self {
+            Self::Local => local::delete(path).await,
+            Self::Remote(remote) => remote.sftp.delete(path).await,
+        }
+    }
 }
 
 /// How a file gets from one location to another.

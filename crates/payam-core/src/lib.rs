@@ -4,6 +4,7 @@
 //! program, so the user's SSH configuration, agent, hardware keys and known
 //! hosts work as they do in a terminal.
 
+mod changes;
 mod connection;
 mod error;
 mod listing;
