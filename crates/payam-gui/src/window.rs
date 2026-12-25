@@ -1,54 +1,36 @@
-use std::cell::{Cell, RefCell};
-use std::ffi::OsString;
+//! The window: two panes, and the copy between them.
+
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
-use chrono::{DateTime, Local};
-use gtk::{gio, glib};
-use payam_core::{ConnectOptions, Connection, Entry, Error, FileKind, PromptHandler, SftpSession};
+use gtk::glib;
+use payam_core::{Error, FileKind, OnConflict, Outcome, Progress, TransferOptions, Warning};
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 
-use crate::prompts;
-
-const CONNECT: &str = "connect";
-const CONNECTING: &str = "connecting";
-const BROWSE: &str = "browse";
-
-/// An open login. Fields are dropped in order, so the session goes first.
-struct Session {
-    sftp: SftpSession,
-    _connection: Connection,
-}
+use crate::location::{Context, Location, Route};
+use crate::pane::{Pane, describe};
+use crate::prompts::choose;
 
 struct Window {
-    runtime: Handle,
-    ssh_config: Option<PathBuf>,
-
+    context: Rc<Context>,
     window: adw::ApplicationWindow,
-    title: adw::WindowTitle,
-    toasts: adw::ToastOverlay,
-    pages: gtk::Stack,
-    folder_buttons: [gtk::Widget; 3],
-    disconnect: gtk::Button,
-    host: adw::EntryRow,
-    connect: gtk::Button,
-    failure: gtk::Label,
-    path: gtk::Entry,
-    up: gtk::Button,
-    busy: gtk::Spinner,
-    rows: gio::ListStore,
-    list: gtk::ColumnView,
-    empty: gtk::Label,
+    panes: [Rc<Pane>; 2],
+    bar: CopyBar,
+    /// The copy under way.
+    copy: RefCell<Option<glib::JoinHandle<()>>>,
+}
 
-    session: RefCell<Option<Arc<Session>>>,
-    folder: RefCell<PathBuf>,
-    entries: RefCell<Vec<Entry>>,
-    show_hidden: Cell<bool>,
-    /// The login or listing under way. A new one replaces it.
-    task: RefCell<Option<glib::JoinHandle<()>>>,
+/// One file to copy.
+struct Job {
+    route: Route,
+    source: PathBuf,
+    /// The new file's name, not a folder.
+    target: PathBuf,
+    target_location: Location,
 }
 
 pub fn open(
@@ -57,595 +39,382 @@ pub fn open(
     ssh_config: Option<PathBuf>,
     host: Option<&str>,
 ) {
-    let window = Window::build(app, runtime, ssh_config);
+    let window = Window::build(app, Context::new(runtime, ssh_config));
     window.window.present();
+    let [left, right] = &window.panes;
+    left.open_this_computer();
     if let Some(host) = host {
-        window.host.set_text(host);
-        window.log_in();
+        right.connect_to(host);
     }
 }
 
 impl Window {
-    fn build(app: &adw::Application, runtime: Handle, ssh_config: Option<PathBuf>) -> Rc<Self> {
-        let title = adw::WindowTitle::new("Payam", "");
-        let up = icon_button("go-up-symbolic", "Parent Folder (Alt+Up)");
-        let refresh = icon_button("view-refresh-symbolic", "Refresh (F5)");
+    fn build(app: &adw::Application, context: Context) -> Rc<Self> {
+        let context = Rc::new(context);
+        let panes = [
+            Pane::new(context.clone(), "go-next-symbolic"),
+            Pane::new(context.clone(), "go-previous-symbolic"),
+        ];
         let hidden = gtk::ToggleButton::builder()
             .icon_name("view-reveal-symbolic")
             .tooltip_text("Show Hidden Files (Ctrl+H)")
             .build();
-        let disconnect = gtk::Button::builder()
-            .label("Disconnect")
-            .visible(false)
-            .build();
-        let header = adw::HeaderBar::builder().title_widget(&title).build();
-        header.pack_start(&up);
-        header.pack_start(&refresh);
+        let header = adw::HeaderBar::new();
         header.pack_start(&hidden);
-        header.pack_end(&disconnect);
-
-        let (connect_page, host, connect, failure) = connect_page();
-        let (connecting_page, cancel) = connecting_page();
-        let rows = gio::ListStore::new::<glib::BoxedAnyObject>();
-        let list = file_list(&rows);
-        let path = gtk::Entry::builder().hexpand(true).build();
-        path.update_property(&[gtk::accessible::Property::Label("Folder")]);
-        let busy = gtk::Spinner::new();
-        busy.set_spinning(true);
-        busy.set_visible(false);
-        let empty = gtk::Label::builder()
-            .label("This folder is empty")
-            .css_classes(["dim-label"])
-            .can_target(false)
-            .visible(false)
+        let split = gtk::Paned::builder()
+            .start_child(&panes[0].widget)
+            .end_child(&panes[1].widget)
+            .shrink_start_child(false)
+            .shrink_end_child(false)
+            .position(550)
             .build();
-        let browse_page = browse_page(&path, &busy, &list, &empty);
-
-        let pages = gtk::Stack::builder()
-            .transition_type(gtk::StackTransitionType::Crossfade)
-            .build();
-        pages.add_named(&connect_page, Some(CONNECT));
-        pages.add_named(&connecting_page, Some(CONNECTING));
-        pages.add_named(&browse_page, Some(BROWSE));
-        let toasts = adw::ToastOverlay::new();
-        toasts.set_child(Some(&pages));
         let content = adw::ToolbarView::new();
         content.add_top_bar(&header);
-        content.set_content(Some(&toasts));
+        content.set_content(Some(&split));
+        let bar = CopyBar::new(&content);
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("Payam")
-            .default_width(800)
-            .default_height(600)
+            .default_width(1100)
+            .default_height(650)
             .content(&content)
             .build();
 
-        let this = Rc::new(Self {
-            runtime,
-            ssh_config,
-            window,
-            title,
-            toasts,
-            pages,
-            folder_buttons: [
-                up.clone().upcast(),
-                refresh.clone().upcast(),
-                hidden.clone().upcast(),
-            ],
-            disconnect: disconnect.clone(),
-            host,
-            connect,
-            failure,
-            path,
-            up: up.clone(),
-            busy,
-            rows,
-            list,
-            empty,
-            session: RefCell::default(),
-            folder: RefCell::default(),
-            entries: RefCell::default(),
-            show_hidden: Cell::new(false),
-            task: RefCell::default(),
-        });
-
-        let on_click = |button: &gtk::Button, action: fn(&Rc<Self>)| {
-            let this = Rc::downgrade(&this);
-            button.connect_clicked(move |_| {
-                if let Some(this) = this.upgrade() {
-                    action(&this);
+        let shortcuts = gtk::ShortcutController::new();
+        shortcuts.set_scope(gtk::ShortcutScope::Managed);
+        shortcuts.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("<Control>h"),
+            Some(gtk::CallbackAction::new({
+                let hidden = hidden.downgrade();
+                move |_, _| {
+                    if let Some(hidden) = hidden.upgrade() {
+                        hidden.set_active(!hidden.is_active());
+                    }
+                    glib::Propagation::Stop
                 }
-            });
-        };
-        on_click(&this.connect, Self::log_in);
-        on_click(&cancel, |this| this.log_out());
-        on_click(&disconnect, |this| this.log_out());
-        on_click(&up, Self::go_up);
-        on_click(&refresh, |this| {
-            let folder = this.folder.borrow().clone();
-            this.go_to(folder);
-        });
+            })),
+        ));
+        window.add_controller(shortcuts);
 
+        let this = Rc::new(Self {
+            context,
+            window,
+            panes,
+            bar,
+            copy: RefCell::default(),
+        });
         let weak = Rc::downgrade(&this);
         hidden.connect_toggled(move |button| {
             if let Some(this) = weak.upgrade() {
-                this.show_hidden.set(button.is_active());
-                this.fill_list();
+                for pane in &this.panes {
+                    pane.set_show_hidden(button.is_active());
+                }
             }
         });
+        for from in 0..2 {
+            let weak = Rc::downgrade(&this);
+            this.panes[from].copy.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.start_copy(from);
+                }
+            });
+        }
         let weak = Rc::downgrade(&this);
-        this.host.connect_entry_activated(move |_| {
+        this.bar.button.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
-                this.log_in();
+                this.bar.hide();
+                if this.stop_copy() {
+                    this.panes[0].tell("Cancelled. Copy the file again to continue");
+                }
             }
         });
-        let connect = this.connect.clone();
-        this.host.connect_changed(move |host| {
-            connect.set_sensitive(!host.text().trim().is_empty());
-        });
-        let weak = Rc::downgrade(&this);
-        this.path.connect_activate(move |_| {
-            if let Some(this) = weak.upgrade() {
-                this.go_to_typed_path();
-            }
-        });
-        let weak = Rc::downgrade(&this);
-        this.list.connect_activate(move |_, position| {
-            if let Some(this) = weak.upgrade() {
-                this.open_row(position);
-            }
-        });
-        this.add_shortcuts(&[
-            ("<Control>l", this.path.upcast_ref()),
-            ("<Alt>Up", up.upcast_ref()),
-            ("F5", refresh.upcast_ref()),
-            ("<Control>h", hidden.upcast_ref()),
-        ]);
         // The window holds the last strong reference to its own state.
         let state = this.clone();
         this.window.connect_close_request(move |_| {
-            state.log_out();
+            state.stop_copy();
+            for pane in &state.panes {
+                pane.close();
+            }
             glib::Propagation::Proceed
         });
-
-        this.show_page(CONNECT);
         this
     }
 
-    /// Keys that press a button or, for the path, start editing. They only
-    /// work while a folder is shown.
-    fn add_shortcuts(&self, shortcuts: &[(&str, &gtk::Widget)]) {
-        let controller = gtk::ShortcutController::new();
-        controller.set_scope(gtk::ShortcutScope::Managed);
-        for (keys, widget) in shortcuts {
-            let widget = widget.downgrade();
-            let action = gtk::CallbackAction::new(move |_, _| {
-                let widget = widget.upgrade().filter(|widget| widget.is_mapped());
-                let Some(widget) = widget else {
-                    return glib::Propagation::Proceed;
-                };
-                match widget.is::<gtk::Entry>() {
-                    true => widget.grab_focus(),
-                    false => widget.activate(),
-                };
-                glib::Propagation::Stop
-            });
-            let trigger = gtk::ShortcutTrigger::parse_string(keys);
-            controller.add_shortcut(gtk::Shortcut::new(trigger, Some(action)));
+    /// Copies the file selected in one pane to the folder open in the other.
+    fn start_copy(self: &Rc<Self>, from: usize) {
+        let pane = &self.panes[from];
+        if self.copy.borrow().is_some() {
+            return pane.tell("Wait until the current copy is finished");
         }
-        self.window.add_controller(controller);
-    }
-
-    fn show_page(&self, page: &str) {
-        self.pages.set_visible_child_name(page);
-        for button in &self.folder_buttons {
-            button.set_visible(page == BROWSE);
-        }
-        self.disconnect.set_visible(page == BROWSE);
-        if page == CONNECT {
-            self.host.grab_focus();
-        }
-    }
-
-    /// Runs `work` in place of whatever is still under way.
-    fn start(&self, work: impl Future<Output = ()> + 'static) {
-        let task = glib::spawn_future_local(work);
-        if let Some(old) = self.task.replace(Some(task)) {
-            old.abort();
-        }
-    }
-
-    /// Runs `work` on the other threads. Dropping the result cancels it.
-    fn in_background<T, F>(&self, work: F) -> impl Future<Output = T> + use<T, F>
-    where
-        T: Send + 'static,
-        F: Future<Output = T> + Send + 'static,
-    {
-        struct AbortOnDrop(tokio::task::AbortHandle);
-        impl Drop for AbortOnDrop {
-            fn drop(&mut self) {
-                self.0.abort();
-            }
-        }
-        // Not started before it is awaited, which would escape the guard.
-        let runtime = self.runtime.clone();
-        async move {
-            let task = runtime.spawn(work);
-            let _guard = AbortOnDrop(task.abort_handle());
-            task.await.expect("background work does not panic")
-        }
-    }
-
-    fn log_in(self: &Rc<Self>) {
-        let host = self.host.text().trim().to_owned();
-        if host.is_empty() {
-            return;
-        }
-        self.failure.set_visible(false);
-        self.title.set_subtitle(&host);
-        self.show_page(CONNECTING);
-
+        let job = match self.plan_copy(from) {
+            Ok(job) => job,
+            Err(reason) => return pane.tell(reason),
+        };
         let this = self.clone();
-        self.start(async move {
-            match this.connect_to(&host).await {
-                Ok((session, home)) => {
-                    this.session.replace(Some(Arc::new(session)));
-                    this.show_page(BROWSE);
-                    this.list.grab_focus();
-                    this.go_to(home);
+        let target_pane = self.panes[1 - from].clone();
+        let task = glib::spawn_future_local(async move {
+            let result = this.run(&job).await;
+            this.copy.take();
+            match result {
+                Ok(Outcome::Skipped) => {
+                    this.bar.hide();
+                    target_pane.tell(&format!("Skipped {}", name(&job.target)));
                 }
-                Err(error) => {
-                    this.log_out();
-                    if !matches!(error, Error::Cancelled) {
-                        this.failure.set_label(&describe(&error));
-                        this.failure.set_visible(true);
+                Ok(Outcome::Copied { path, warnings, .. }) => {
+                    this.bar.hide();
+                    target_pane.tell(&copied(&path, &warnings));
+                    for pane in &this.panes {
+                        pane.file_added(&job.target_location, &path);
                     }
                 }
+                Err(error) => {
+                    let name = name(&job.source);
+                    let reason = describe(&error);
+                    this.bar.fail(&format!("{name} was not copied. {reason}"));
+                }
             }
         });
+        self.copy.replace(Some(task));
     }
 
-    async fn connect_to(&self, host: &str) -> Result<(Session, PathBuf), Error> {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let options = ConnectOptions {
-            config_file: self.ssh_config.clone(),
-            prompt_handler: Some(PromptHandler {
-                helper: std::env::current_exe().map_err(Error::SshNotRunnable)?,
-                prompts: sender,
-            }),
-        };
-        let prompts = prompts::show_all(self.window.clone(), host.to_owned(), receiver);
-        let host = host.to_owned();
-        let login = self.in_background(async move {
-            let connection = Connection::open(&host, options).await?;
-            let sftp = connection.sftp().await?;
-            let home = sftp.full_path(Path::new(".")).await?;
-            let session = Session {
-                sftp,
-                _connection: connection,
-            };
-            Ok((session, home))
-        });
-        tokio::pin!(login);
-        tokio::select! {
-            result = &mut login => result,
-            // The questions are over, but the login may not be.
-            () = prompts => login.await,
+    fn plan_copy(&self, from: usize) -> Result<Job, &'static str> {
+        let (source, target) = (self.panes[from].place(), self.panes[1 - from].place());
+        let (from_location, folder) = source.ok_or("Open a folder first")?;
+        let entry = self.panes[from].selected();
+        let entry = entry.ok_or("Select a file to copy")?;
+        if entry.kind == FileKind::Directory {
+            return Err("Whole folders can't be copied yet");
         }
+        let (target_location, target) = target.ok_or("Open a folder in the other pane first")?;
+        let route = Route::between(&from_location, &target_location);
+        Ok(Job {
+            route: route.ok_or("Files can't be copied between two servers yet")?,
+            source: folder.join(&entry.name),
+            target: target.join(&entry.name),
+            target_location,
+        })
     }
 
-    /// Ends the login or the attempt to log in.
-    fn log_out(&self) {
-        if let Some(task) = self.task.take() {
+    /// Cancels the copy. Returns `false` if there is none.
+    fn stop_copy(&self) -> bool {
+        let task = self.copy.take();
+        if let Some(task) = &task {
             task.abort();
         }
-        if let Some(session) = self.session.take() {
-            // Closing waits for ssh, so it must not happen on this thread.
-            self.runtime.spawn_blocking(move || drop(session));
-        }
-        self.entries.take();
-        self.rows.remove_all();
-        self.title.set_subtitle("");
-        self.show_page(CONNECT);
+        task.is_some()
     }
 
-    fn go_up(self: &Rc<Self>) {
-        let parent = self.folder.borrow().parent().map(Path::to_owned);
-        if let Some(parent) = parent {
-            self.go_to(parent);
-        }
-    }
-
-    fn go_to_typed_path(self: &Rc<Self>) {
-        let typed = self.path.text();
-        let current = self.folder.borrow().clone();
-        // Names that are not valid text only survive if they are not typed.
-        if *typed == *current.to_string_lossy() {
-            return self.go_to(current);
-        }
-        let target = match typed.starts_with('~') {
-            true => PathBuf::from(typed),
-            false => current.join(typed),
-        };
-        self.go_to(target);
-    }
-
-    fn go_to(self: &Rc<Self>, folder: PathBuf) {
-        let Some(session) = self.session.borrow().clone() else {
-            return;
-        };
-        self.busy.set_visible(true);
-        let this = self.clone();
-        self.start(async move {
-            let listing = this.in_background(async move {
-                let folder = session.sftp.full_path(&folder).await?;
-                let mut entries = session.sftp.list(&folder).await?;
-                // Creating the sort keys once keeps large folders quick.
-                entries.sort_by_cached_key(sort_key);
-                Ok((folder, entries))
-            });
-            match listing.await {
-                Ok((folder, entries)) => this.show_folder(folder, entries),
-                Err(error) => this.report(&error),
+    /// Copies the file, asking what to do when something is in the way.
+    async fn run(&self, job: &Job) -> Result<Outcome, Error> {
+        let mut options = TransferOptions::default();
+        loop {
+            let error = match self.attempt(job, options.clone()).await {
+                Ok(outcome) => return Ok(outcome),
+                Err(error) => error,
+            };
+            let replaces = matches!(
+                options.on_conflict,
+                OnConflict::Overwrite | OnConflict::KeepNewer
+            );
+            match &error {
+                Error::AlreadyExists { path } => match self.ask_about_existing(path).await {
+                    Some(choice) => options.on_conflict = choice,
+                    None => return Ok(Outcome::Skipped),
+                },
+                Error::FolderNotWritable { .. } if replaces && !options.allow_in_place => {
+                    if !self.ask_about_writing_in_place(&job.target).await {
+                        return Ok(Outcome::Skipped);
+                    }
+                    options.allow_in_place = true;
+                }
+                _ => return Err(error),
             }
-            this.busy.set_visible(false);
+        }
+    }
+
+    async fn attempt(&self, job: &Job, options: TransferOptions) -> Result<Outcome, Error> {
+        let (sender, progress) = watch::channel(None);
+        let (route, source, target) = (job.route.clone(), job.source.clone(), job.target.clone());
+        let copy = self.context.in_background(async move {
+            let report = |progress| {
+                sender.send_replace(Some(progress));
+            };
+            route.copy(&source, &target, &options, report).await
         });
-    }
-
-    fn show_folder(&self, folder: PathBuf, entries: Vec<Entry>) {
-        self.path.set_text(&folder.to_string_lossy());
-        self.up.set_sensitive(folder.parent().is_some());
-        self.folder.replace(folder);
-        self.entries.replace(entries);
-        self.fill_list();
-        if self.rows.n_items() > 0 {
-            self.list
-                .scroll_to(0, None, gtk::ListScrollFlags::NONE, None);
-        }
-    }
-
-    /// Shows an error without leaving the current folder.
-    fn report(&self, error: &Error) {
-        self.path.set_text(&self.folder.borrow().to_string_lossy());
-        let toast = adw::Toast::builder()
-            .title(describe(error))
-            .use_markup(false)
-            .build();
-        self.toasts.add_toast(toast);
-    }
-
-    fn open_row(self: &Rc<Self>, position: u32) {
-        let row = self.rows.item(position);
-        let Some(row) = row.and_downcast::<glib::BoxedAnyObject>() else {
-            return;
-        };
-        let (kind, path) = {
-            let entry = row.borrow::<Entry>();
-            (entry.kind, self.folder.borrow().join(&entry.name))
-        };
-        match kind {
-            FileKind::Directory => self.go_to(path),
-            FileKind::Symlink => self.open_link(path),
-            FileKind::File | FileKind::Other => {}
-        }
-    }
-
-    /// Only the server knows whether a link points to a folder.
-    fn open_link(self: &Rc<Self>, path: PathBuf) {
-        let Some(session) = self.session.borrow().clone() else {
-            return;
-        };
-        let this = self.clone();
-        self.start(async move {
-            let link = path.clone();
-            let check = this.in_background(async move { session.sftp.is_folder(&link).await });
-            match check.await {
-                Ok(true) => this.go_to(path),
-                Ok(false) => {}
-                Err(error) => this.report(&error),
+        self.bar.start(&format!("Copying {}", name(&job.source)));
+        let show_progress = async {
+            let mut start = None;
+            loop {
+                glib::timeout_future(Duration::from_millis(100)).await;
+                let now = *progress.borrow();
+                if let Some(now) = now {
+                    // What an earlier attempt copied says nothing about speed.
+                    let (since, already) = *start.get_or_insert((Instant::now(), now.done));
+                    self.bar.show(now, now.done - already, since.elapsed());
+                }
             }
-        });
+        };
+        tokio::select! {
+            result = copy => result,
+            () = show_progress => unreachable!("runs until the copy ends"),
+        }
     }
 
-    fn fill_list(&self) {
-        let entries = self.entries.borrow();
-        let rows: Vec<_> = entries
-            .iter()
-            .filter(|entry| self.show_hidden.get() || !entry.is_hidden())
-            .map(|entry| glib::BoxedAnyObject::new(entry.clone()))
-            .collect();
-        self.empty.set_label(match entries.len() {
-            0 => "This folder is empty",
-            _ => "This folder only has hidden files",
-        });
-        self.empty.set_visible(rows.is_empty());
-        self.rows.splice(0, self.rows.n_items(), &rows);
+    /// `None` leaves the existing file alone.
+    async fn ask_about_existing(&self, path: &Path) -> Option<OnConflict> {
+        let dialog = adw::AlertDialog::new(
+            Some("Replace the Existing File?"),
+            Some(&format!("{} already exists.", path.display())),
+        );
+        dialog.add_responses(&[
+            ("skip", "Skip"),
+            ("rename", "Keep Both"),
+            ("newer", "Replace Only If Older"),
+            ("overwrite", "Replace"),
+        ]);
+        dialog.set_response_appearance("overwrite", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("skip"));
+        dialog.set_close_response("skip");
+        match choose(dialog, &self.window).await.as_str() {
+            "rename" => Some(OnConflict::Rename),
+            "newer" => Some(OnConflict::KeepNewer),
+            "overwrite" => Some(OnConflict::Overwrite),
+            _ => None,
+        }
+    }
+
+    async fn ask_about_writing_in_place(&self, path: &Path) -> bool {
+        let dialog = adw::AlertDialog::new(
+            Some("Write Directly Into the File?"),
+            Some(&format!(
+                "The folder of {} does not allow new files, so the file can't be replaced \
+                 safely. If writing into it is interrupted, the file will be damaged.",
+                path.display()
+            )),
+        );
+        dialog.add_responses(&[("cancel", "Cancel"), ("write", "Write Directly")]);
+        dialog.set_response_appearance("write", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        choose(dialog, &self.window).await == "write"
     }
 }
 
-fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
-    gtk::Button::builder()
-        .icon_name(icon)
-        .tooltip_text(tooltip)
-        .build()
+/// Shows the copy at the bottom of the window. A failure stays until closed.
+struct CopyBar {
+    view: adw::ToolbarView,
+    text: gtk::Label,
+    progress: gtk::ProgressBar,
+    details: gtk::Label,
+    button: gtk::Button,
 }
 
-fn connect_page() -> (gtk::Widget, adw::EntryRow, gtk::Button, gtk::Label) {
-    let host = adw::EntryRow::builder()
-        .title("Host")
-        .input_hints(gtk::InputHints::NO_SPELLCHECK)
-        .build();
-    let group = adw::PreferencesGroup::new();
-    group.add(&host);
-    let connect = gtk::Button::builder()
-        .label("Connect")
-        .halign(gtk::Align::Center)
-        .sensitive(false)
-        .css_classes(["pill", "suggested-action"])
-        .build();
-    let failure = gtk::Label::builder()
-        .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .selectable(true)
-        .visible(false)
-        .css_classes(["error"])
-        .build();
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
-    content.append(&group);
-    content.append(&failure);
-    content.append(&connect);
-    let page = adw::StatusPage::builder()
-        .icon_name("network-server-symbolic")
-        .css_classes(["compact"])
-        .title("Connect to a Server")
-        .description("A name from your SSH configuration, or user@host")
-        .child(
-            &adw::Clamp::builder()
-                .maximum_size(420)
-                .child(&content)
-                .build(),
-        )
-        .build();
-    (page.upcast(), host, connect, failure)
-}
-
-fn connecting_page() -> (gtk::Widget, gtk::Button) {
-    let spinner = gtk::Spinner::builder()
-        .spinning(true)
-        .width_request(48)
-        .height_request(48)
-        .build();
-    let cancel = gtk::Button::builder()
-        .label("Cancel")
-        .css_classes(["pill"])
-        .build();
-    let page = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(24)
-        .halign(gtk::Align::Center)
-        .valign(gtk::Align::Center)
-        .build();
-    page.append(&spinner);
-    page.append(&gtk::Label::new(Some("Connecting…")));
-    page.append(&cancel);
-    (page.upcast(), cancel)
-}
-
-fn browse_page(
-    path: &gtk::Entry,
-    busy: &gtk::Spinner,
-    list: &gtk::ColumnView,
-    empty: &gtk::Label,
-) -> gtk::Widget {
-    let bar = gtk::Box::builder()
-        .spacing(6)
-        .margin_start(6)
-        .margin_end(6)
-        .margin_bottom(6)
-        .build();
-    bar.append(path);
-    bar.append(busy);
-    let scroller = gtk::ScrolledWindow::builder()
-        .vexpand(true)
-        .child(list)
-        .build();
-    let content = gtk::Overlay::builder().child(&scroller).build();
-    content.add_overlay(empty);
-    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    page.append(&bar);
-    page.append(&content);
-    page.upcast()
-}
-
-fn file_list(rows: &gio::ListStore) -> gtk::ColumnView {
-    let list = gtk::ColumnView::builder()
-        .model(&gtk::SingleSelection::new(Some(rows.clone())))
-        .build();
-    list.update_property(&[gtk::accessible::Property::Label("Files")]);
-    let name = column("Name", true, |entry| {
-        entry.name.to_string_lossy().into_owned()
-    });
-    name.set_expand(true);
-    list.append_column(&name);
-    list.append_column(&column("Size", false, |entry| match entry.kind {
-        FileKind::File => entry
-            .size
-            .map_or(String::new(), |size| glib::format_size(size).into()),
-        _ => String::new(),
-    }));
-    list.append_column(&column("Modified", false, |entry| {
-        entry.modified.map_or(String::new(), |time| {
-            DateTime::<Local>::from(time)
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
-        })
-    }));
-    list
-}
-
-fn column(title: &str, with_icon: bool, text: fn(&Entry) -> String) -> gtk::ColumnViewColumn {
-    let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(move |_, item| {
-        let label = gtk::Label::builder()
+impl CopyBar {
+    fn new(view: &adw::ToolbarView) -> Self {
+        let text = gtk::Label::builder()
             .xalign(0.0)
-            .single_line_mode(true)
-            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
             .build();
-        let cell = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        if with_icon {
-            cell.append(&gtk::Image::new());
-        } else {
-            label.add_css_class("dim-label");
-            label.add_css_class("numeric");
-            label.set_ellipsize(gtk::pango::EllipsizeMode::None);
+        let progress = gtk::ProgressBar::new();
+        let details = gtk::Label::builder()
+            .xalign(0.0)
+            .css_classes(["dim-label", "numeric"])
+            .build();
+        let button = gtk::Button::builder()
+            .valign(gtk::Align::Center)
+            // It disappears when clicked, which would lose the focus.
+            .focus_on_click(false)
+            .build();
+        let column = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .hexpand(true)
+            .build();
+        column.append(&text);
+        column.append(&progress);
+        column.append(&details);
+        let content = gtk::Box::builder()
+            .spacing(12)
+            .margin_top(9)
+            .margin_bottom(9)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        content.append(&column);
+        content.append(&button);
+        view.add_bottom_bar(&content);
+        view.set_reveal_bottom_bars(false);
+        Self {
+            view: view.clone(),
+            text,
+            progress,
+            details,
+            button,
         }
-        cell.append(&label);
-        list_item(item).set_child(Some(&cell));
-    });
-    factory.connect_bind(move |_, item| {
-        let item = list_item(item);
-        let row = item.item().and_downcast::<glib::BoxedAnyObject>();
-        let row = row.expect("rows are boxed entries");
-        let entry = row.borrow::<Entry>();
-        let cell = item.child().expect("setup added a child");
-        let label = cell.last_child().and_downcast::<gtk::Label>();
-        label.expect("setup added a label").set_label(&text(&entry));
-        if with_icon {
-            let icon = cell.first_child().and_downcast::<gtk::Image>();
-            let icon = icon.expect("setup added an icon");
-            icon.set_icon_name(Some(match entry.kind {
-                FileKind::Directory => "folder-symbolic",
-                FileKind::Symlink => "emblem-symbolic-link",
-                FileKind::File | FileKind::Other => "text-x-generic-symbolic",
-            }));
+    }
+
+    fn start(&self, text: &str) {
+        self.text.set_label(text);
+        self.text.remove_css_class("error");
+        self.progress.set_fraction(0.0);
+        self.details.set_label("Starting…");
+        self.set_running(true);
+    }
+
+    /// `copied` is what this attempt added in the time `elapsed`.
+    fn show(&self, progress: Progress, copied: u64, elapsed: Duration) {
+        let Progress { done, total } = progress;
+        let fraction = match total {
+            0 => 1.0,
+            _ => done as f64 / total as f64,
+        };
+        self.progress.set_fraction(fraction);
+        let mut text = format!(
+            "{} of {}",
+            glib::format_size(done),
+            glib::format_size(total)
+        );
+        if elapsed >= Duration::from_millis(500) {
+            let speed = copied as f64 / elapsed.as_secs_f64();
+            text += &format!(", {}/s", glib::format_size(speed as u64));
         }
-    });
-    gtk::ColumnViewColumn::new(Some(title), Some(factory))
-}
+        self.details.set_label(&text);
+    }
 
-fn list_item(item: &glib::Object) -> &gtk::ListItem {
-    item.downcast_ref().expect("column views use list items")
-}
+    fn fail(&self, text: &str) {
+        self.text.set_label(text);
+        self.text.add_css_class("error");
+        self.set_running(false);
+    }
 
-/// Folders first, then by name without regard to case.
-fn sort_key(entry: &Entry) -> (bool, String, OsString) {
-    (
-        entry.kind != FileKind::Directory,
-        entry.name.to_string_lossy().to_lowercase(),
-        entry.name.clone(),
-    )
-}
+    fn set_running(&self, running: bool) {
+        self.progress.set_visible(running);
+        self.details.set_visible(running);
+        self.button
+            .set_label(if running { "Cancel" } else { "Close" });
+        self.view.set_reveal_bottom_bars(true);
+    }
 
-/// Puts the reason first, because long messages are cut off at the end.
-fn describe(error: &Error) -> String {
-    match std::error::Error::source(error) {
-        Some(reason) => capitalized(&format!("{reason}: {error}")),
-        None => capitalized(&error.to_string()),
+    fn hide(&self) {
+        self.view.set_reveal_bottom_bars(false);
     }
 }
 
-fn capitalized(text: &str) -> String {
-    let mut chars = text.chars();
-    let first = chars.next().map(|first| first.to_uppercase().to_string());
-    first.unwrap_or_default() + chars.as_str()
+fn name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
+fn copied(path: &Path, warnings: &[Warning]) -> String {
+    let mut text = format!("Copied {}", name(path));
+    for warning in warnings {
+        text += match warning {
+            Warning::OwnerChanged => "; it now has a different owner or group",
+            Warning::PermissionsNotSet => "; its permissions could not be set",
+            Warning::ModifiedTimeNotSet => "; its modification time could not be set",
+            _ => "; some of its details could not be kept",
+        };
+    }
+    text
 }

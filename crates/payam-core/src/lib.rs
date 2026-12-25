@@ -7,6 +7,7 @@
 mod connection;
 mod error;
 mod listing;
+pub mod local;
 mod place;
 mod prompt;
 mod transfer;

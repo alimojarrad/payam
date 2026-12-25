@@ -1,0 +1,675 @@
+//! One half of the window: chooses a location and browses its folders.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use adw::prelude::*;
+use chrono::{DateTime, Local};
+use gtk::{gio, glib};
+use payam_core::{ConnectOptions, Entry, Error, FileKind, PromptHandler};
+use tokio::sync::mpsc;
+
+use crate::location::{Context, Location, Login};
+use crate::prompts;
+
+const CHOOSE: &str = "choose";
+const CONNECTING: &str = "connecting";
+const BROWSE: &str = "browse";
+
+pub struct Pane {
+    context: Rc<Context>,
+
+    pub widget: adw::ToastOverlay,
+    pages: gtk::Stack,
+    host: adw::EntryRow,
+    connect: gtk::Button,
+    failure: gtk::Label,
+    name: gtk::Label,
+    leave: gtk::Button,
+    path: gtk::Entry,
+    up: gtk::Button,
+    /// Pressed to copy the selected file to the other pane.
+    pub copy: gtk::Button,
+    busy: gtk::Spinner,
+    rows: gio::ListStore,
+    selection: gtk::SingleSelection,
+    list: gtk::ColumnView,
+    empty: gtk::Label,
+
+    /// `None` until one is chosen.
+    location: RefCell<Option<Location>>,
+    folder: RefCell<PathBuf>,
+    entries: RefCell<Vec<Entry>>,
+    show_hidden: Cell<bool>,
+    /// The login or listing under way. A new one replaces it.
+    task: RefCell<Option<glib::JoinHandle<()>>>,
+}
+
+impl Pane {
+    /// `copy_icon` points to the other pane.
+    pub fn new(context: Rc<Context>, copy_icon: &str) -> Rc<Self> {
+        let (choose_page, host, connect, this_computer, failure) = choose_page();
+        let (connecting_page, cancel) = connecting_page();
+
+        let name = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["heading"])
+            .build();
+        let busy = gtk::Spinner::builder()
+            .spinning(true)
+            .visible(false)
+            .build();
+        let leave = icon_button("network-server-symbolic", "");
+        let copy = icon_button(copy_icon, "Copy to the Other Pane (Ctrl+Enter)");
+        let up = icon_button("go-up-symbolic", "Parent Folder (Alt+Up)");
+        let refresh = icon_button("view-refresh-symbolic", "Refresh (F5)");
+        let path = gtk::Entry::builder().hexpand(true).build();
+        path.update_property(&[gtk::accessible::Property::Label("Folder")]);
+
+        let rows = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let selection = gtk::SingleSelection::new(Some(rows.clone()));
+        let list = file_list(&selection);
+        let empty = gtk::Label::builder()
+            .css_classes(["dim-label"])
+            .can_target(false)
+            .visible(false)
+            .build();
+        let top = bar(&[name.upcast_ref(), busy.upcast_ref(), leave.upcast_ref()]);
+        let bottom = bar(&[
+            up.upcast_ref(),
+            refresh.upcast_ref(),
+            path.upcast_ref(),
+            copy.upcast_ref(),
+        ]);
+        let browse_page = browse_page(&top, &bottom, &list, &empty);
+
+        let pages = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .build();
+        pages.add_named(&choose_page, Some(CHOOSE));
+        pages.add_named(&connecting_page, Some(CONNECTING));
+        pages.add_named(&browse_page, Some(BROWSE));
+        let widget = adw::ToastOverlay::new();
+        widget.set_child(Some(&pages));
+
+        let this = Rc::new(Self {
+            context,
+            widget,
+            pages,
+            host,
+            connect,
+            failure,
+            name,
+            leave,
+            path,
+            up,
+            copy,
+            busy,
+            rows,
+            selection,
+            list,
+            empty,
+            location: RefCell::default(),
+            folder: RefCell::default(),
+            entries: RefCell::default(),
+            show_hidden: Cell::new(false),
+            task: RefCell::default(),
+        });
+
+        let on_click = |button: &gtk::Button, action: fn(&Rc<Self>)| {
+            let this = Rc::downgrade(&this);
+            button.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade() {
+                    action(&this);
+                }
+            });
+        };
+        on_click(&this.connect, Self::log_in);
+        on_click(&this_computer, Self::open_this_computer);
+        on_click(&cancel, |this| this.leave());
+        on_click(&this.leave, |this| this.leave());
+        on_click(&this.up, Self::go_up);
+        on_click(&refresh, |this| {
+            let folder = this.folder.borrow().clone();
+            this.go_to(folder, None);
+        });
+
+        let weak = Rc::downgrade(&this);
+        this.host.connect_entry_activated(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.log_in();
+            }
+        });
+        let connect = this.connect.clone();
+        this.host.connect_changed(move |host| {
+            connect.set_sensitive(!host.text().trim().is_empty());
+        });
+        let weak = Rc::downgrade(&this);
+        this.path.connect_activate(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.go_to_typed_path();
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        this.list.connect_activate(move |_, position| {
+            if let Some(this) = weak.upgrade() {
+                this.open_row(position);
+            }
+        });
+        this.add_shortcuts(&[
+            ("<Control>l", this.path.upcast_ref()),
+            ("<Alt>Up", this.up.upcast_ref()),
+            ("F5", refresh.upcast_ref()),
+            ("<Control>Return", this.copy.upcast_ref()),
+            ("<Control>KP_Enter", this.copy.upcast_ref()),
+        ]);
+        this
+    }
+
+    /// Keys that press a button or, for the path, start editing. They work
+    /// while the focus is in this pane and a folder is shown.
+    fn add_shortcuts(&self, shortcuts: &[(&str, &gtk::Widget)]) {
+        let controller = gtk::ShortcutController::new();
+        // Before the file list, which would treat Ctrl+Enter as Enter.
+        controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+        for (keys, widget) in shortcuts {
+            let widget = widget.downgrade();
+            let action = gtk::CallbackAction::new(move |_, _| {
+                let widget = widget.upgrade().filter(|widget| widget.is_mapped());
+                let Some(widget) = widget else {
+                    return glib::Propagation::Proceed;
+                };
+                match widget.is::<gtk::Entry>() {
+                    true => widget.grab_focus(),
+                    false => widget.activate(),
+                };
+                glib::Propagation::Stop
+            });
+            let trigger = gtk::ShortcutTrigger::parse_string(keys);
+            controller.add_shortcut(gtk::Shortcut::new(trigger, Some(action)));
+        }
+        self.widget.add_controller(controller);
+    }
+
+    /// Moves the focus here, unless the user is busy in the other pane.
+    fn focus(&self, widget: &impl IsA<gtk::Widget>) {
+        let focus = self.widget.root().and_then(|root| root.focus());
+        let elsewhere = |focus: gtk::Widget| focus.is_mapped() && !focus.is_ancestor(&self.widget);
+        if !focus.is_some_and(elsewhere) {
+            widget.grab_focus();
+        }
+    }
+
+    /// Runs `work` in place of whatever is still under way.
+    fn start(&self, work: impl Future<Output = ()> + 'static) {
+        let task = glib::spawn_future_local(work);
+        if let Some(old) = self.task.replace(Some(task)) {
+            old.abort();
+        }
+    }
+
+    pub fn open_this_computer(self: &Rc<Self>) {
+        self.show_location(Location::Local, glib::home_dir());
+    }
+
+    fn show_location(self: &Rc<Self>, location: Location, folder: PathBuf) {
+        self.name.set_label(location.name());
+        let (icon, tooltip) = match location {
+            Location::Local => ("network-server-symbolic", "Connect to a Server"),
+            Location::Remote(_) => ("media-eject-symbolic", "Disconnect"),
+        };
+        self.leave.set_icon_name(icon);
+        self.leave.set_tooltip_text(Some(tooltip));
+        self.path.set_text(&folder.to_string_lossy());
+        self.folder.replace(folder.clone());
+        self.location.replace(Some(location));
+        self.pages.set_visible_child_name(BROWSE);
+        self.focus(&self.list);
+        self.go_to(folder, None);
+    }
+
+    pub fn connect_to(self: &Rc<Self>, host: &str) {
+        self.host.set_text(host);
+        self.log_in();
+    }
+
+    fn log_in(self: &Rc<Self>) {
+        let host = self.host.text().trim().to_owned();
+        if host.is_empty() {
+            return;
+        }
+        self.failure.set_visible(false);
+        self.pages.set_visible_child_name(CONNECTING);
+
+        let this = self.clone();
+        self.start(async move {
+            match this.open_remote(&host).await {
+                Ok((location, home)) => this.show_location(location, home),
+                Err(error) => {
+                    this.leave();
+                    if !matches!(error, Error::Cancelled) {
+                        this.failure.set_label(&describe(&error));
+                        this.failure.set_visible(true);
+                    }
+                }
+            }
+        });
+    }
+
+    async fn open_remote(&self, host: &str) -> Result<(Location, PathBuf), Error> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let options = ConnectOptions {
+            config_file: self.context.ssh_config.clone(),
+            prompt_handler: Some(PromptHandler {
+                helper: std::env::current_exe().map_err(Error::SshNotRunnable)?,
+                prompts: sender,
+            }),
+        };
+        let prompts = prompts::show_all(self.widget.clone(), host.to_owned(), receiver);
+        let shared = self.context.login(host);
+        let host = host.to_owned();
+        let login = self.context.in_background(async move {
+            if let Some(login) = shared {
+                // If that login no longer works, start a new one.
+                if let Ok(opened) = Location::remote(login).await {
+                    return Ok(opened);
+                }
+            }
+            Location::remote(Login::open(&host, options).await?).await
+        });
+        tokio::pin!(login);
+        let (remote, home) = tokio::select! {
+            result = &mut login => result,
+            // The questions are over, but the login may not be.
+            () = prompts => login.await,
+        }?;
+        self.context.remember(&remote.login);
+        Ok((Location::Remote(remote), home))
+    }
+
+    /// Leaves the location, or stops connecting, to choose another one.
+    fn leave(&self) {
+        self.close();
+        self.pages.set_visible_child_name(CHOOSE);
+        self.focus(&self.host);
+    }
+
+    /// Stops all work and closes the session.
+    pub fn close(&self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.busy.set_visible(false);
+        self.location.take();
+        self.entries.take();
+        self.rows.remove_all();
+    }
+
+    fn go_up(self: &Rc<Self>) {
+        let parent = self.folder.borrow().parent().map(Path::to_owned);
+        if let Some(parent) = parent {
+            self.go_to(parent, None);
+        }
+    }
+
+    fn go_to_typed_path(self: &Rc<Self>) {
+        let typed = self.path.text();
+        let current = self.folder.borrow().clone();
+        // Names that are not valid text only survive if they are not typed.
+        if *typed == *current.to_string_lossy() {
+            return self.go_to(current, None);
+        }
+        let is_local = matches!(*self.location.borrow(), Some(Location::Local));
+        let target = match Path::new(&typed).strip_prefix("~") {
+            Ok(rest) if is_local => glib::home_dir().join(rest),
+            // Servers know their own home folders.
+            _ if !is_local && typed.starts_with('~') => PathBuf::from(typed),
+            _ => current.join(typed),
+        };
+        self.go_to(target, None);
+    }
+
+    /// Shows a folder and selects the file called `select`, if it is there.
+    fn go_to(self: &Rc<Self>, folder: PathBuf, select: Option<OsString>) {
+        let Some(location) = self.location.borrow().clone() else {
+            return;
+        };
+        self.busy.set_visible(true);
+        let this = self.clone();
+        self.start(async move {
+            let listing = this.context.in_background(async move {
+                let folder = location.full_path(&folder).await?;
+                let mut entries = location.list(&folder).await?;
+                // Creating the sort keys once keeps large folders quick.
+                entries.sort_by_cached_key(sort_key);
+                Ok((folder, entries))
+            });
+            match listing.await {
+                Ok((folder, entries)) => this.show_folder(folder, entries, select.as_deref()),
+                Err(error) => this.report(&error),
+            }
+            this.busy.set_visible(false);
+        });
+    }
+
+    fn show_folder(&self, folder: PathBuf, entries: Vec<Entry>, select: Option<&OsStr>) {
+        self.path.set_text(&folder.to_string_lossy());
+        self.up.set_sensitive(folder.parent().is_some());
+        self.folder.replace(folder);
+        self.entries.replace(entries);
+        self.fill_list();
+        let is_selected = |position: &u32| {
+            let row = self.rows.item(*position);
+            let row = row.and_downcast::<glib::BoxedAnyObject>();
+            row.is_some_and(|row| Some(row.borrow::<Entry>().name.as_os_str()) == select)
+        };
+        let selected = select.and_then(|_| (0..self.rows.n_items()).find(is_selected));
+        if self.rows.n_items() > 0 {
+            let position = selected.unwrap_or(0);
+            self.list
+                .scroll_to(position, None, gtk::ListScrollFlags::SELECT, None);
+        }
+    }
+
+    /// Where this pane is, if it shows a folder.
+    pub fn place(&self) -> Option<(Location, PathBuf)> {
+        let location = self.location.borrow().clone()?;
+        Some((location, self.folder.borrow().clone()))
+    }
+
+    pub fn selected(&self) -> Option<Entry> {
+        let row = self.selection.selected_item();
+        let row = row.and_downcast::<glib::BoxedAnyObject>()?;
+        let entry = row.borrow::<Entry>().clone();
+        Some(entry)
+    }
+
+    /// Shows a new file, if its folder is still open here.
+    pub fn file_added(self: &Rc<Self>, location: &Location, path: &Path) {
+        let Some((here, folder)) = self.place() else {
+            return;
+        };
+        // Don't replace a folder change that the user is waiting for.
+        let waiting = self.busy.is_visible();
+        if !waiting && here.is_same_as(location) && path.parent() == Some(&folder) {
+            self.go_to(folder, path.file_name().map(OsStr::to_owned));
+        }
+    }
+
+    /// Shows an error without leaving the current folder.
+    fn report(&self, error: &Error) {
+        self.path.set_text(&self.folder.borrow().to_string_lossy());
+        self.tell(&describe(error));
+    }
+
+    pub fn tell(&self, message: &str) {
+        let toast = adw::Toast::builder()
+            .title(message)
+            .use_markup(false)
+            .build();
+        self.widget.add_toast(toast);
+    }
+
+    pub fn set_show_hidden(&self, show: bool) {
+        self.show_hidden.set(show);
+        self.fill_list();
+    }
+
+    fn open_row(self: &Rc<Self>, position: u32) {
+        let row = self.rows.item(position);
+        let Some(row) = row.and_downcast::<glib::BoxedAnyObject>() else {
+            return;
+        };
+        let (kind, path) = {
+            let entry = row.borrow::<Entry>();
+            (entry.kind, self.folder.borrow().join(&entry.name))
+        };
+        match kind {
+            FileKind::Directory => self.go_to(path, None),
+            FileKind::Symlink => self.open_link(path),
+            FileKind::File | FileKind::Other => {}
+        }
+    }
+
+    /// Links have to be followed to know whether they point to a folder.
+    fn open_link(self: &Rc<Self>, path: PathBuf) {
+        let Some(location) = self.location.borrow().clone() else {
+            return;
+        };
+        self.busy.set_visible(true);
+        let this = self.clone();
+        self.start(async move {
+            let link = path.clone();
+            let check = async move { location.is_folder(&link).await };
+            let result = this.context.in_background(check).await;
+            this.busy.set_visible(false);
+            match result {
+                Ok(true) => this.go_to(path, None),
+                Ok(false) => {}
+                Err(error) => this.report(&error),
+            }
+        });
+    }
+
+    fn fill_list(&self) {
+        let entries = self.entries.borrow();
+        let rows: Vec<_> = entries
+            .iter()
+            .filter(|entry| self.show_hidden.get() || !entry.is_hidden())
+            .map(|entry| glib::BoxedAnyObject::new(entry.clone()))
+            .collect();
+        self.empty.set_label(match entries.len() {
+            0 => "This folder is empty",
+            _ => "This folder only has hidden files",
+        });
+        self.empty.set_visible(rows.is_empty());
+        self.rows.splice(0, self.rows.n_items(), &rows);
+    }
+}
+
+fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .icon_name(icon)
+        .tooltip_text(tooltip)
+        .build()
+}
+
+fn choose_page() -> (
+    gtk::Widget,
+    adw::EntryRow,
+    gtk::Button,
+    gtk::Button,
+    gtk::Label,
+) {
+    let host = adw::EntryRow::builder()
+        .title("Host")
+        .input_hints(gtk::InputHints::NO_SPELLCHECK)
+        .build();
+    let group = adw::PreferencesGroup::new();
+    group.add(&host);
+    let connect = gtk::Button::builder()
+        .label("Connect")
+        .halign(gtk::Align::Center)
+        .sensitive(false)
+        .css_classes(["pill", "suggested-action"])
+        .build();
+    let this_computer = gtk::Button::builder()
+        .label("Browse This Computer")
+        .halign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .build();
+    let failure = gtk::Label::builder()
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .selectable(true)
+        .visible(false)
+        .css_classes(["error"])
+        .build();
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    content.append(&group);
+    content.append(&failure);
+    content.append(&connect);
+    content.append(&this_computer);
+    let page = adw::StatusPage::builder()
+        .icon_name("network-server-symbolic")
+        .css_classes(["compact"])
+        .title("Connect to a Server")
+        .description("A name from your SSH configuration, or user@host")
+        .child(
+            &adw::Clamp::builder()
+                .maximum_size(420)
+                .child(&content)
+                .build(),
+        )
+        .build();
+    (page.upcast(), host, connect, this_computer, failure)
+}
+
+fn connecting_page() -> (gtk::Widget, gtk::Button) {
+    let spinner = gtk::Spinner::builder()
+        .spinning(true)
+        .width_request(48)
+        .height_request(48)
+        .build();
+    let cancel = gtk::Button::builder()
+        .label("Cancel")
+        .css_classes(["pill"])
+        .build();
+    let page = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(24)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    page.append(&spinner);
+    page.append(&gtk::Label::new(Some("Connecting…")));
+    page.append(&cancel);
+    (page.upcast(), cancel)
+}
+
+fn bar(widgets: &[&gtk::Widget]) -> gtk::Box {
+    let bar = gtk::Box::builder()
+        .spacing(6)
+        .margin_start(6)
+        .margin_end(6)
+        .margin_bottom(6)
+        .build();
+    for widget in widgets {
+        bar.append(*widget);
+    }
+    bar
+}
+
+fn browse_page(
+    top: &gtk::Box,
+    bottom: &gtk::Box,
+    list: &gtk::ColumnView,
+    empty: &gtk::Label,
+) -> gtk::Widget {
+    let scroller = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(list)
+        .build();
+    let content = gtk::Overlay::builder().child(&scroller).build();
+    content.add_overlay(empty);
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    page.append(top);
+    page.append(bottom);
+    page.append(&content);
+    page.upcast()
+}
+
+fn file_list(selection: &gtk::SingleSelection) -> gtk::ColumnView {
+    let list = gtk::ColumnView::builder().model(selection).build();
+    list.update_property(&[gtk::accessible::Property::Label("Files")]);
+    let name = column("Name", true, |entry| {
+        entry.name.to_string_lossy().into_owned()
+    });
+    name.set_expand(true);
+    list.append_column(&name);
+    list.append_column(&column("Size", false, |entry| match entry.kind {
+        FileKind::File => entry
+            .size
+            .map_or(String::new(), |size| glib::format_size(size).into()),
+        _ => String::new(),
+    }));
+    list.append_column(&column("Modified", false, |entry| {
+        entry.modified.map_or(String::new(), |time| {
+            DateTime::<Local>::from(time)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+    }));
+    list
+}
+
+fn column(title: &str, with_icon: bool, text: fn(&Entry) -> String) -> gtk::ColumnViewColumn {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(move |_, item| {
+        let label = gtk::Label::builder()
+            .xalign(0.0)
+            .single_line_mode(true)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .build();
+        let cell = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        if with_icon {
+            cell.append(&gtk::Image::new());
+        } else {
+            label.add_css_class("dim-label");
+            label.add_css_class("numeric");
+            label.set_ellipsize(gtk::pango::EllipsizeMode::None);
+        }
+        cell.append(&label);
+        list_item(item).set_child(Some(&cell));
+    });
+    factory.connect_bind(move |_, item| {
+        let item = list_item(item);
+        let row = item.item().and_downcast::<glib::BoxedAnyObject>();
+        let row = row.expect("rows are boxed entries");
+        let entry = row.borrow::<Entry>();
+        let cell = item.child().expect("setup added a child");
+        let label = cell.last_child().and_downcast::<gtk::Label>();
+        label.expect("setup added a label").set_label(&text(&entry));
+        if with_icon {
+            let icon = cell.first_child().and_downcast::<gtk::Image>();
+            let icon = icon.expect("setup added an icon");
+            icon.set_icon_name(Some(match entry.kind {
+                FileKind::Directory => "folder-symbolic",
+                FileKind::Symlink => "emblem-symbolic-link",
+                FileKind::File | FileKind::Other => "text-x-generic-symbolic",
+            }));
+        }
+    });
+    gtk::ColumnViewColumn::new(Some(title), Some(factory))
+}
+
+fn list_item(item: &glib::Object) -> &gtk::ListItem {
+    item.downcast_ref().expect("column views use list items")
+}
+
+/// Folders first, then by name without regard to case.
+fn sort_key(entry: &Entry) -> (bool, String, OsString) {
+    (
+        entry.kind != FileKind::Directory,
+        entry.name.to_string_lossy().to_lowercase(),
+        entry.name.clone(),
+    )
+}
+
+/// Puts the reason first, because long messages are cut off at the end.
+pub fn describe(error: &Error) -> String {
+    match std::error::Error::source(error) {
+        Some(reason) => capitalized(&format!("{reason}: {error}")),
+        None => capitalized(&error.to_string()),
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().map(|first| first.to_uppercase().to_string());
+    first.unwrap_or_default() + chars.as_str()
+}

@@ -92,7 +92,7 @@ impl SftpSession {
         options: &TransferOptions,
         progress: impl FnMut(Progress),
     ) -> Result<Outcome, Error> {
-        copy(
+        copy_file(
             (&self.sftp, self.host.as_bytes(), remote),
             (&Local, local),
             options,
@@ -111,7 +111,7 @@ impl SftpSession {
         progress: impl FnMut(Progress),
     ) -> Result<Outcome, Error> {
         let source = std::path::absolute(local).map_err(|e| read_error(local, e))?;
-        copy(
+        copy_file(
             (&Local, b"", &source),
             (&self.sftp, remote),
             options,
@@ -128,7 +128,7 @@ impl SftpSession {
     }
 }
 
-fn read_error(path: &Path, source: io::Error) -> Error {
+pub(crate) fn read_error(path: &Path, source: io::Error) -> Error {
     Error::Read {
         path: path.to_owned(),
         source,
@@ -142,7 +142,7 @@ fn write_error(path: &Path, source: io::Error) -> Error {
     }
 }
 
-async fn copy<S: Place, D: Place>(
+pub(crate) async fn copy_file<S: Place, D: Place>(
     (from, host, source): (&S, &[u8], &Path),
     (to, requested): (&D, &Path),
     options: &TransferOptions,

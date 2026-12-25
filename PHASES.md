@@ -11,7 +11,7 @@ Scope and design are in [proposal.md](proposal.md).
 | 0. Foundation | Project builds, tests run, CI is set up | Done |
 | 1. Connect and list | List a remote folder from the command line | Works on a real server; hardware key login still to try |
 | 2. Safe file transfer | Upload, download and resume one file | Works on a real server; resume tested only locally |
-| 3. Folders, queue and speed | Many files, measured against `sftp` | On hold until the first window works |
+| 3. Folders, queue and speed | Many files, measured against `sftp` | On hold while the app gets its basics |
 | 4. File browser | First version of the GTK4 app | In progress |
 | 5. Terminal and hosts | Host list and terminal on the shared login | Not started |
 | 6. Version 1.0 | Remaining features, packaging, documentation | Not started |
@@ -63,8 +63,8 @@ Started before phase 3, to try the app and its login prompts early. Until the
 queue exists, the app copies one file at a time.
 
 - [x] Connect from a window and browse remote folders
-- [ ] Two panes, each local or remote
-- [ ] Copy single files, with progress, cancel and conflict choices
+- [x] Two panes, each local or remote
+- [x] Copy single files, with progress, cancel and conflict choices
 - [ ] Transfer queue view (needs phase 3)
 - [x] Password, passphrase and host key prompts in the app
 - [ ] Rename, delete, create folder, change permissions

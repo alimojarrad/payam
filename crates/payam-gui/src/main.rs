@@ -1,3 +1,5 @@
+mod location;
+mod pane;
 mod prompts;
 mod window;
 

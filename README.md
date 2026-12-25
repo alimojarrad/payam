@@ -2,9 +2,10 @@
 
 A file transfer app for Linux, built on SSH, with a terminal attached.
 
-**Early development.** So far there is a command-line tool that lists
-remote folders and copies single files, and a first window that browses them. See the [proposal](proposal.md) for the plan and
-[PHASES.md](PHASES.md) for progress.
+**Early development.** So far there is a window with two panes, each showing
+folders on this computer or a server, that copies single files between them. A
+command-line tool does the same for testing. See the [proposal](proposal.md) for
+the plan and [PHASES.md](PHASES.md) for progress.
 
 ## Try it
 
@@ -17,7 +18,9 @@ on Debian and Ubuntu.
 cargo run -p payam-gui
 ```
 
-The command-line tool can do more for now:
+Select a file and press Ctrl+Enter to copy it to the other pane.
+
+The command-line tool works without a window:
 
 ```
 cargo run -p payam-cli -- ls myserver:/var/log
@@ -27,7 +30,7 @@ cargo run -p payam-cli -- put notes.txt myserver:Documents/
 
 `myserver` can be any host from your `~/.ssh/config`, or `user@host`.
 
-If a copy is interrupted, run the same command again to resume it. Until it is
+If a copy is interrupted, copy the file again to resume it. Until it is
 complete, the data is in a hidden file named `.payam-….part` next to the
 destination. If you don't resume, or the source changes, you can delete it.
 

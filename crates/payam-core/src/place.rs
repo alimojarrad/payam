@@ -65,7 +65,7 @@ pub(crate) trait Place {
 pub(crate) struct Local;
 
 /// Disk work can block, so it runs on threads meant for that.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
     tokio::task::spawn_blocking(work)
@@ -73,7 +73,7 @@ async fn blocking<T: Send + 'static>(
         .map_err(io::Error::other)?
 }
 
-fn local_info(metadata: &std::fs::Metadata) -> Info {
+pub(crate) fn local_info(metadata: &std::fs::Metadata) -> Info {
     let file_type = metadata.file_type();
     Info {
         kind: if file_type.is_file() {

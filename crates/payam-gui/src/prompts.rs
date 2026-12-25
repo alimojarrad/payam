@@ -1,4 +1,4 @@
-//! Dialogs for the questions `ssh` asks during a login.
+//! Dialogs, mainly for the questions `ssh` asks during a login.
 
 use std::cell::Cell;
 
@@ -75,23 +75,11 @@ async fn show(parent: &impl IsA<gtk::Widget>, host: &str, mut prompt: Prompt, re
         _ => dialog.set_default_response(Some(CANCEL)),
     }
 
-    // The library's own `choose_future` crashes if it is dropped early.
-    let (sender, receiver) = oneshot::channel();
-    let sender = Cell::new(Some(sender));
-    dialog.connect_response(None, move |_, response| {
-        if let Some(sender) = sender.take() {
-            let _ = sender.send(response == ACCEPT);
-        }
-    });
-    dialog.present(Some(parent));
-
     // Also closes the dialog if the login ends while it is open.
-    let mut open = CloseOnDrop(Some(dialog));
     let accepted = tokio::select! {
-        response = receiver => response.unwrap_or(false),
+        response = choose(dialog, parent) => response == ACCEPT,
         () = prompt.closed() => return,
     };
-    open.0 = None;
     if accepted {
         match prompt.kind {
             PromptKind::Secret => prompt.answer(entry.text().into()),
@@ -99,6 +87,25 @@ async fn show(parent: &impl IsA<gtk::Widget>, host: &str, mut prompt: Prompt, re
         }
     }
     // Otherwise dropping the prompt cancels the login.
+}
+
+/// Shows a dialog and waits for the response. Dropping the future closes it.
+pub async fn choose(dialog: adw::AlertDialog, parent: &impl IsA<gtk::Widget>) -> String {
+    // The library's own `choose_future` crashes if it is dropped early.
+    let (sender, receiver) = oneshot::channel();
+    let sender = Cell::new(Some(sender));
+    dialog.connect_response(None, move |_, response| {
+        if let Some(sender) = sender.take() {
+            let _ = sender.send(response.to_owned());
+        }
+    });
+    dialog.present(Some(parent));
+
+    let close_response = dialog.close_response();
+    let mut open = CloseOnDrop(Some(dialog));
+    let response = receiver.await;
+    open.0 = None;
+    response.unwrap_or_else(|_| close_response.into())
 }
 
 struct CloseOnDrop(Option<adw::AlertDialog>);
