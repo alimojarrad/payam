@@ -80,7 +80,7 @@ Started before phase 3, to try the app and its login prompts early.
 ## Phase 5: Terminal and hosts
 
 - [x] Host list from `~/.ssh/config`, including `Include`, with search
-- [ ] Terminal tabs that reuse the file pane's login
+- [x] Terminal tabs that reuse the file pane's login
 - [ ] Reconnect after a lost connection
 - [ ] Last folder remembered for each host
 

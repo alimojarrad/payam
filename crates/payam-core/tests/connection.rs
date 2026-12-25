@@ -73,3 +73,23 @@ async fn server_without_sftp_is_explained() {
         other => panic!("unexpected result: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn a_terminal_uses_the_open_login() {
+    let server = TestServer::start();
+    let connection = Connection::open("good", server.options()).await.unwrap();
+    let command = connection.terminal_command();
+    let mut shell = std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = b"test -t 0 && echo answer $((6 * 7))\nexit 3\n";
+    std::io::Write::write_all(shell.stdin.as_mut().unwrap(), input).unwrap();
+    let output = shell.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("answer 42"), "{text}");
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(server.logins(), 1);
+}

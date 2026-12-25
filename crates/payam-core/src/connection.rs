@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -138,32 +139,45 @@ impl Connection {
         }
     }
 
+    /// The program and arguments that show a shell on the server, over the open
+    /// login. Has to run in a terminal.
+    pub fn terminal_command(&self) -> Vec<OsString> {
+        let mut command = self.any_ssh();
+        only_shared(&mut command);
+        command
+            .args(["-o", "RequestTTY=force", "--"])
+            .arg(&self.host);
+        let program = command.get_program().to_owned();
+        let args = command.get_args().map(ToOwned::to_owned);
+        std::iter::once(program).chain(args).collect()
+    }
+
     /// For sessions that use the open login.
     fn shared_ssh(&self) -> std::process::Command {
         let mut command = self.ssh();
-        // If the shared login is gone, fail instead of asking for a password
-        // at an unexpected moment.
-        command.args(["-o", "ControlMaster=no", "-o", "BatchMode=yes"]);
+        only_shared(&mut command);
+        command
+    }
+
+    /// For everything but terminals.
+    fn ssh(&self) -> std::process::Command {
+        let mut command = self.any_ssh();
+        // Settings meant for terminal logins would break or slow down ours.
+        for option in ["ForwardX11=no", "RemoteCommand=none", "RequestTTY=no"] {
+            command.args(["-o", option]);
+        }
         command
     }
 
     /// The parts of the command line shared by every `ssh` we start.
-    fn ssh(&self) -> std::process::Command {
+    fn any_ssh(&self) -> std::process::Command {
         let mut command = std::process::Command::new("ssh");
         if let Some(file) = &self.options.config_file {
             command.arg("-F").arg(file);
         }
         command.arg("-S").arg(self.dir.path().join("ctl"));
-        // Settings meant for terminal logins would break or slow down ours.
-        // Port forwards, for example, may already be in use by a terminal.
-        for option in [
-            "ClearAllForwardings=yes",
-            "ForwardX11=no",
-            "RemoteCommand=none",
-            "RequestTTY=no",
-        ] {
-            command.args(["-o", option]);
-        }
+        // Port forwards may already be in use by another login.
+        command.args(["-o", "ClearAllForwardings=yes"]);
         command
     }
 }
@@ -185,6 +199,12 @@ impl Drop for Connection {
             .stderr(Stdio::null())
             .status();
     }
+}
+
+/// If the shared login is gone, fail instead of asking for a password at an
+/// unexpected moment.
+fn only_shared(ssh: &mut std::process::Command) {
+    ssh.args(["-o", "ControlMaster=no", "-o", "BatchMode=yes"]);
 }
 
 /// Creates a folder only this user can open. Its path must be short, because

@@ -1,4 +1,4 @@
-//! The window: two panes, and the list of copies between them.
+//! The window: two panes, the list of copies between them, and terminals.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -11,12 +11,14 @@ use tokio::runtime::Handle;
 use crate::location::{Context, Location};
 use crate::pane::{Dropped, Pane};
 use crate::prompts::choose;
+use crate::terminals::Terminals;
 use crate::transfers::{Request, Transfers};
 
 struct Window {
     window: adw::ApplicationWindow,
     panes: [Rc<Pane>; 2],
     transfers: Rc<Transfers>,
+    terminals: Rc<Terminals>,
     /// Whether the question about closing the window is on screen.
     asking_to_close: Cell<bool>,
 }
@@ -60,7 +62,16 @@ impl Window {
             .build();
         let content = adw::ToolbarView::new();
         content.add_top_bar(&header);
-        content.set_content(Some(&split));
+        let terminals = Terminals::new();
+        let rows = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .start_child(&split)
+            .end_child(&terminals.widget)
+            .shrink_start_child(false)
+            .shrink_end_child(false)
+            .position(330)
+            .build();
+        content.set_content(Some(&rows));
         let transfers = Transfers::new(context, &content);
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -90,6 +101,7 @@ impl Window {
             window,
             panes,
             transfers,
+            terminals,
             asking_to_close: Cell::new(false),
         });
         let weak = Rc::downgrade(&this);
@@ -105,6 +117,15 @@ impl Window {
             this.panes[from].copy.connect_clicked(move |_| {
                 if let Some(this) = weak.upgrade() {
                     this.copy_selected(from);
+                }
+            });
+        }
+        for pane in &this.panes {
+            let (weak, from) = (Rc::downgrade(&this), Rc::downgrade(pane));
+            pane.terminal.connect_clicked(move |_| {
+                let place = from.upgrade().and_then(|pane| pane.place());
+                if let (Some(this), Some((Location::Remote(remote), _))) = (weak.upgrade(), place) {
+                    this.terminals.open(remote.login.clone());
                 }
             });
         }
@@ -137,6 +158,8 @@ impl Window {
                 hosts.push(location.name().to_owned());
             }
         }
+        hosts.extend(self.terminals.hosts());
+        hosts.sort();
         hosts.dedup();
         let connected = match hosts.is_empty() {
             true => None,
@@ -185,6 +208,7 @@ impl Window {
         let this = self.clone();
         glib::spawn_future_local(async move {
             this.transfers.shut_down().await;
+            this.terminals.close_all();
             for pane in &this.panes {
                 pane.close();
             }

@@ -10,9 +10,9 @@ the plan and [PHASES.md](PHASES.md) for progress.
 ## Try it
 
 You need Rust 1.85 or later and the OpenSSH client, version 8.4 or later. The
-app also needs GTK 4.14 and libadwaita 1.5 or later, with their development
-files: `gtk4-devel libadwaita-devel` on Fedora, `libgtk-4-dev libadwaita-1-dev`
-on Debian and Ubuntu.
+app also needs GTK 4.14, libadwaita 1.5 and VTE 0.76 or later, with their
+development files: `gtk4-devel libadwaita-devel vte291-gtk4-devel` on Fedora,
+`libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev` on Debian and Ubuntu.
 
 ```
 cargo run -p payam-gui
@@ -25,6 +25,9 @@ Ctrl+Enter. You can also drop files from your file manager.
 To find something in the open folder, just start typing. The back button on the
 side of a mouse opens the parent folder, and the forward button returns.
 Right-click it to rename it, delete it or change its permissions.
+
+While a pane shows a server, F4 opens a terminal there without logging in again.
+It stays open if the pane is disconnected.
 
 The command-line tool works without a window:
 

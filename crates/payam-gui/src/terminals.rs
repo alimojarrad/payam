@@ -1,0 +1,238 @@
+//! Terminals on servers, as tabs below the panes.
+
+use std::cell::RefCell;
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use adw::prelude::*;
+use gtk::{gio, glib};
+
+use vte::prelude::*;
+
+use crate::location::Login;
+
+const SCROLLBACK_LINES: i64 = 10_000;
+/// What `ssh` returns if it failed itself. Otherwise it returns what the last
+/// command in the terminal did.
+const SSH_FAILED: i32 = 255;
+/// A shell that fails this quickly was probably never there.
+const TOO_SHORT: Duration = Duration::from_secs(2);
+
+struct Tab {
+    page: adw::TabPage,
+    /// Keeps the login open, also after the pane was disconnected.
+    login: Arc<Login>,
+}
+
+pub struct Terminals {
+    /// Hidden while there are no tabs.
+    pub widget: gtk::Box,
+    view: adw::TabView,
+    tabs: RefCell<Vec<Tab>>,
+}
+
+impl Terminals {
+    pub fn new() -> Rc<Self> {
+        let view = adw::TabView::builder().vexpand(true).build();
+        // Programs in the terminal need the other ones.
+        view.set_shortcuts(
+            adw::TabViewShortcuts::CONTROL_TAB | adw::TabViewShortcuts::CONTROL_SHIFT_TAB,
+        );
+        let bar = adw::TabBar::builder().view(&view).autohide(false).build();
+        let widget = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .visible(false)
+            .build();
+        widget.append(&bar);
+        widget.append(&view);
+
+        let this = Rc::new(Self {
+            widget,
+            view,
+            tabs: RefCell::default(),
+        });
+        let weak = Rc::downgrade(&this);
+        this.view.connect_page_detached(move |_, page, _| {
+            if let Some(this) = weak.upgrade() {
+                this.tabs.borrow_mut().retain(|tab| tab.page != *page);
+                this.widget.set_visible(!this.tabs.borrow().is_empty());
+            }
+        });
+        this.view.connect_selected_page_notify(|view| {
+            if let Some(page) = view.selected_page() {
+                page.child().grab_focus();
+            }
+        });
+        this
+    }
+
+    /// The hosts that terminals are open on.
+    pub fn hosts(&self) -> Vec<String> {
+        let tabs = self.tabs.borrow();
+        tabs.iter().map(|tab| tab.login.host().to_owned()).collect()
+    }
+
+    pub fn close_all(&self) {
+        while self.view.n_pages() > 0 {
+            self.view.close_page(&self.view.nth_page(0));
+        }
+    }
+
+    /// Starts a shell on the server, over the open login.
+    pub fn open(&self, login: Arc<Login>) {
+        let terminal = vte::Terminal::builder()
+            .scrollback_lines(SCROLLBACK_LINES as u32)
+            .scroll_on_keystroke(true)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        terminal.update_property(&[gtk::accessible::Property::Label("Terminal")]);
+        add_clipboard(&terminal);
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&terminal)
+            .build();
+
+        let host = login.host().to_owned();
+        let command = login.connection().terminal_command();
+        let page = self.view.append(&scroller);
+        page.set_title(&host);
+        self.tabs.borrow_mut().push(Tab {
+            page: page.clone(),
+            login,
+        });
+        self.widget.set_visible(true);
+        self.view.set_selected_page(&page);
+        terminal.grab_focus();
+
+        let weak = page.downgrade();
+        terminal.connect_window_title_changed(move |terminal| {
+            if let Some(page) = weak.upgrade() {
+                let title = terminal.window_title().filter(|title| !title.is_empty());
+                page.set_title(title.as_deref().unwrap_or(&host));
+            }
+        });
+
+        let started = Instant::now();
+        let (view, weak) = (self.view.downgrade(), page.downgrade());
+        terminal.connect_child_exited(move |terminal, status| {
+            let (Some(view), Some(page)) = (view.upgrade(), weak.upgrade()) else {
+                return;
+            };
+            if ended_normally(ExitStatus::from_raw(status), started.elapsed()) {
+                // Not while the terminal is still busy with this signal.
+                glib::idle_add_local_once(move || {
+                    if view.page_position(&page) >= 0 {
+                        view.close_page(&page);
+                    }
+                });
+            } else {
+                // Leaves the reason on screen, which ssh wrote there.
+                show_end(terminal, &page, "The connection has ended.");
+            }
+        });
+
+        let Some(command) = command
+            .iter()
+            .map(|part| part.to_str())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return show_end(
+                &terminal,
+                &page,
+                "The path of the SSH configuration file is not valid text.",
+            );
+        };
+        let weak = terminal.downgrade();
+        terminal.spawn_async(
+            vte::PtyFlags::DEFAULT,
+            None,
+            &command,
+            &[],
+            glib::SpawnFlags::SEARCH_PATH,
+            || {},
+            -1,
+            gio::Cancellable::NONE,
+            move |result| {
+                if let (Err(error), Some(terminal)) = (result, weak.upgrade()) {
+                    show_end(&terminal, &page, error.message());
+                }
+            },
+        );
+    }
+}
+
+/// Whether the user ended the shell, rather than something going wrong.
+fn ended_normally(status: ExitStatus, after: Duration) -> bool {
+    match status.code() {
+        Some(0) => true,
+        Some(SSH_FAILED) | None => false,
+        Some(_) => after >= TOO_SHORT,
+    }
+}
+
+fn show_end(terminal: &vte::Terminal, page: &adw::TabPage, reason: &str) {
+    terminal.feed(format!("\r\n\x1b[0;1m{reason}\x1b[0m\r\n").as_bytes());
+    terminal.set_input_enabled(false);
+    page.set_icon(Some(&gio::ThemedIcon::new("network-offline-symbolic")));
+}
+
+/// Copying and pasting, with the keys other terminals use and a menu.
+fn add_clipboard(terminal: &vte::Terminal) {
+    let actions = gio::SimpleActionGroup::new();
+    let add = |name, action: fn(&vte::Terminal)| {
+        let weak = terminal.downgrade();
+        let entry = gio::SimpleAction::new(name, None);
+        entry.connect_activate(move |_, _| {
+            if let Some(terminal) = weak.upgrade() {
+                action(&terminal);
+            }
+        });
+        actions.add_action(&entry);
+    };
+    add("copy", |terminal| {
+        if terminal.has_selection() {
+            terminal.copy_clipboard_format(vte::Format::Text);
+        }
+    });
+    add("paste", |terminal| terminal.paste_clipboard());
+    terminal.insert_action_group("terminal", Some(&actions));
+
+    let menu = gio::Menu::new();
+    menu.append(Some("Copy"), Some("terminal.copy"));
+    menu.append(Some("Paste"), Some("terminal.paste"));
+    terminal.set_context_menu_model(Some(&menu));
+
+    let keys = gtk::ShortcutController::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    for (key, action) in [
+        ("<Control><Shift>c", "terminal.copy"),
+        ("<Control><Shift>v", "terminal.paste"),
+    ] {
+        keys.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string(key),
+            Some(gtk::NamedAction::new(action)),
+        ));
+    }
+    terminal.add_controller(keys);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_shell_that_ran_closes_its_tab() {
+        let exit = |code: i32| ExitStatus::from_raw(code << 8);
+        let (short, long) = (Duration::from_millis(100), Duration::from_secs(60));
+        assert!(ended_normally(exit(0), short));
+        // The last command failed, but the user still left on purpose.
+        assert!(ended_normally(exit(1), long));
+        assert!(!ended_normally(exit(1), short));
+        assert!(!ended_normally(exit(255), long));
+        assert!(!ended_normally(ExitStatus::from_raw(9), long));
+    }
+}

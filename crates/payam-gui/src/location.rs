@@ -153,6 +153,14 @@ impl AsRef<Connection> for Login {
 }
 
 impl Login {
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
     /// Must be called on the runtime.
     pub async fn open(host: &str, options: ConnectOptions) -> Result<Arc<Self>, Error> {
         let connection = Connection::open(host, options).await?;
