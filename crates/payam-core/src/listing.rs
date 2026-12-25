@@ -8,6 +8,7 @@ use tokio::process::Child;
 
 use crate::Error;
 use crate::place::{Place, io_error};
+use crate::shell::Shell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
@@ -42,15 +43,17 @@ impl Entry {
 pub struct SftpSession {
     pub(crate) sftp: Sftp,
     pub(crate) host: String,
+    pub(crate) shell: Shell,
     /// Kept so that `ssh` stops when the session is dropped.
     _ssh: Child,
 }
 
 impl SftpSession {
-    pub(crate) fn new(sftp: Sftp, host: String, ssh: Child) -> Self {
+    pub(crate) fn new(sftp: Sftp, host: String, shell: Shell, ssh: Child) -> Self {
         Self {
             sftp,
             host,
+            shell,
             _ssh: ssh,
         }
     }

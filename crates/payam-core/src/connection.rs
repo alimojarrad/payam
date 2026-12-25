@@ -8,6 +8,7 @@ use tempfile::TempDir;
 use tokio::process::Command;
 
 use crate::prompt::PromptServer;
+use crate::shell::Shell;
 use crate::{Error, PromptHandler, SftpSession};
 
 /// If Payam is killed, the login closes by itself after this many idle seconds.
@@ -93,10 +94,8 @@ impl Connection {
             .tempfile_in(self.dir.path())
             .map_err(Error::ControlDir)?;
 
-        let mut child = Command::from(self.ssh())
-            // If the shared login is gone, fail instead of asking for a
-            // password at an unexpected moment.
-            .args(["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-E"])
+        let mut child = Command::from(self.shared_ssh())
+            .arg("-E")
             .arg(log.path())
             .args(["-s", "--", &self.host, "sftp"])
             .stdin(Stdio::piped())
@@ -112,7 +111,17 @@ impl Connection {
         // up when many small files each need several.
         let options = SftpOptions::new().flush_interval(std::time::Duration::ZERO);
         match Sftp::new(stdin, stdout, options).await {
-            Ok(sftp) => Ok(SftpSession::new(sftp, self.host.clone(), child)),
+            Ok(sftp) => {
+                let mut ssh = self.shared_ssh();
+                ssh.args(["--", &self.host]);
+                let ssh = ssh.get_args().map(ToOwned::to_owned).collect();
+                Ok(SftpSession::new(
+                    sftp,
+                    self.host.clone(),
+                    Shell { ssh },
+                    child,
+                ))
+            }
             Err(error) => {
                 // Let ssh finish writing its own, more useful, explanation.
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
@@ -127,6 +136,15 @@ impl Connection {
                 })
             }
         }
+    }
+
+    /// For sessions that use the open login.
+    fn shared_ssh(&self) -> std::process::Command {
+        let mut command = self.ssh();
+        // If the shared login is gone, fail instead of asking for a password
+        // at an unexpected moment.
+        command.args(["-o", "ControlMaster=no", "-o", "BatchMode=yes"]);
+        command
     }
 
     /// The parts of the command line shared by every `ssh` we start.

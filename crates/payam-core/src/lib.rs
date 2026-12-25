@@ -12,6 +12,7 @@ pub mod local;
 mod place;
 mod prompt;
 mod queue;
+mod shell;
 mod striped;
 mod transfer;
 
