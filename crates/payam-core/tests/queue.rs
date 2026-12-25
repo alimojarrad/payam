@@ -460,3 +460,34 @@ async fn jobs_can_be_removed_and_missing_sources_are_reported() {
     let id = setup.add(setup.upload(), &source, &setup.server.folder().join("b"));
     setup.succeed(id).await;
 }
+
+#[tokio::test]
+async fn several_items_are_one_job() {
+    let setup = Setup::new().await;
+    let (local, remote) = (setup.local.path(), setup.server.folder());
+    make_small_files(&local.join("a"), 20);
+    fs::write(local.join("b"), "new").unwrap();
+    fs::write(local.join("c"), "c").unwrap();
+    fs::write(remote.join("b"), "old").unwrap();
+
+    let names = ["a", "b", "missing", "c"];
+    let items = names.map(|name| (local.join(name), remote.join(name)));
+    let options = TransferOptions::default();
+    let id = setup.queue.add_all(setup.upload(), items.into(), options);
+    let status = setup.finish(id).await;
+    assert_eq!(status.files_done, 21);
+    let mut failed: Vec<_> = setup.queue.failures(id);
+    failed.sort_by_key(|failure| failure.source.clone());
+    let failed: Vec<_> = failed.iter().map(|f| f.source.clone()).collect();
+    assert_eq!(failed, [local.join("b"), local.join("missing")]);
+    assert_eq!(fs::read(remote.join("b")).unwrap(), b"old");
+
+    fs::write(local.join("missing"), "found").unwrap();
+    setup.queue.retry(id, Some(&overwrite()), |_| true);
+    setup.succeed(id).await;
+    for name in ["b", "missing", "c"] {
+        let copied = fs::read(remote.join(name)).unwrap();
+        assert_eq!(copied, fs::read(local.join(name)).unwrap());
+    }
+    assert!(tree(&remote.join("a")) == tree(&local.join("a")));
+}

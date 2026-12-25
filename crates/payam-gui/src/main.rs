@@ -38,6 +38,7 @@ fn main() -> ExitCode {
         .application_id(APP_ID)
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
+    app.connect_startup(|_| add_style());
     let handle = runtime.handle().clone();
     app.connect_activate(move |app| {
         window::open(
@@ -52,4 +53,16 @@ fn main() -> ExitCode {
     // Gives a login that is still open the time to close.
     runtime.shutdown_timeout(Duration::from_secs(2));
     ExitCode::from(code.get())
+}
+
+fn add_style() {
+    let style = gtk::CssProvider::new();
+    style.load_from_string(include_str!("style.css"));
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &style,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
 }

@@ -1,0 +1,20 @@
+/* The folder that dragged files would be copied into. */
+.drop-folder,
+.drop-pane:drop(active) {
+  /* Unlike a shadow, this is drawn over the content. */
+  outline: 2px solid @accent_color;
+  outline-offset: -2px;
+  box-shadow: none;
+}
+
+/* The whole row is marked instead. */
+.drop-folder box:drop(active) {
+  box-shadow: none;
+}
+
+.dragged-file {
+  padding: 6px 12px;
+  border-radius: 6px;
+  background-color: @popover_bg_color;
+  color: @popover_fg_color;
+}

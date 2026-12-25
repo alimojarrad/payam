@@ -68,6 +68,7 @@ pub enum JobState {
 #[derive(Debug, Clone)]
 pub struct JobStatus {
     pub id: JobId,
+    /// The first one, if there are several.
     pub source: PathBuf,
     pub target: PathBuf,
     pub state: JobState,
@@ -225,23 +226,37 @@ impl Queue {
         target: PathBuf,
         options: TransferOptions,
     ) -> JobId {
+        self.add_all(direction, vec![(source, target)], options)
+    }
+
+    /// Adds several files and folders as one job. Each comes with its new
+    /// name, as in [`add`](Self::add).
+    pub fn add_all(
+        &self,
+        direction: Direction,
+        items: Vec<(PathBuf, PathBuf)>,
+        options: TransferOptions,
+    ) -> JobId {
+        let (source, target) = items.first().cloned().unwrap_or_default();
+        // The last one is taken first.
+        let roots = items.into_iter().rev().map(|(source, target)| Task {
+            what: What::Root,
+            source,
+            target,
+            options: options.clone(),
+            counted: Arc::default(),
+            was_interrupted: false,
+        });
         let mut jobs = self.0.shared.lock();
         jobs.last_id += 1;
         let id = JobId(jobs.last_id);
         jobs.list.push(Job {
             id,
             direction,
-            source: source.clone(),
-            target: target.clone(),
+            source,
+            target,
             state: JobState::Waiting,
-            folders: vec![Task {
-                what: What::Root,
-                source,
-                target,
-                options,
-                counted: Arc::default(),
-                was_interrupted: false,
-            }],
+            folders: roots.collect(),
             small_files: VecDeque::new(),
             large_files: VecDeque::new(),
             folders_running: 0,

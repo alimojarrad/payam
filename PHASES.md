@@ -67,7 +67,9 @@ Started before phase 3, to try the app and its login prompts early.
 - [x] Transfer queue view, with whole folders
 - [x] Password, passphrase and host key prompts in the app
 - [x] Rename, delete, create folder, change permissions
-- [ ] Drag and drop, including with the desktop's file manager
+- [x] Drag and drop between the panes, and with the desktop's file manager for
+      files on this computer
+- [ ] Drag files from a server straight to the desktop's file manager
 - [ ] Folders with 50,000 entries stay smooth
 - [ ] Early Flatpak build to test access to keys and the agent
 

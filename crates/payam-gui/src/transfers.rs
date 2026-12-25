@@ -38,9 +38,9 @@ pub struct Transfers {
 /// What to copy, and which panes show it.
 pub struct Request {
     pub direction: Direction,
-    pub source: PathBuf,
-    /// The new name, not a folder.
-    pub target: PathBuf,
+    pub sources: Vec<PathBuf>,
+    /// Where to put them.
+    pub folder: PathBuf,
     pub from: Location,
     pub to: Location,
     pub target_pane: Rc<Pane>,
@@ -95,10 +95,13 @@ impl Transfers {
     }
 
     pub fn add(self: &Rc<Self>, request: Request) {
-        let id = self.queue.add(
+        let items = request.sources.iter().filter_map(|source| {
+            let target = request.folder.join(source.file_name()?);
+            Some((source.clone(), target))
+        });
+        let id = self.queue.add_all(
             request.direction.clone(),
-            request.source.clone(),
-            request.target.clone(),
+            items.collect(),
             TransferOptions::default(),
         );
         let row = Row::new(id, request);
@@ -190,7 +193,6 @@ impl Transfers {
     /// Called once each time a job stops.
     fn settle(&self, row: &Rc<Row>, status: &JobStatus) {
         row.refresh_panes();
-        let name = name(&row.request.target);
         let tell = |text: &str| row.request.target_pane.tell(text);
         match &status.state {
             JobState::Finished if status.failures > 0 => {
@@ -198,7 +200,7 @@ impl Transfers {
                 row.question.set(failures.iter().any(needs_decision));
             }
             JobState::Finished => {
-                tell(&summary(&name, status));
+                tell(&summary(&row.request.sources, status));
                 self.queue.remove(row.id);
             }
             JobState::Cancelled => {
@@ -299,6 +301,12 @@ impl Transfers {
         });
     }
 
+    fn skip(&self, row: &Row, which: fn(&Failure) -> bool) {
+        self.queue.skip(row.id, which);
+        // Perhaps nothing is left to decide.
+        row.is_settled.set(false);
+    }
+
     async fn ask_about_existing(&self, row: &Row, first: &Error, count: usize) {
         let (heading, text) = match count {
             1 => ("Replace the Existing File?", format!("{first}.")),
@@ -306,7 +314,12 @@ impl Transfers {
                 "Replace the Existing Files?",
                 format!(
                     "{count} files already exist in {}.",
-                    row.request.target.display()
+                    match row.request.sources.as_slice() {
+                        // They are all in this folder.
+                        [folder] => row.request.folder.join(name(folder)),
+                        _ => row.request.folder.clone(),
+                    }
+                    .display()
                 ),
             ),
         };
@@ -322,7 +335,7 @@ impl Transfers {
         // The copy stays in the list, to be decided later.
         dialog.set_close_response("later");
         let on_conflict = match choose(dialog, &self.view).await.as_str() {
-            "skip" => return self.queue.skip(row.id, exists_already),
+            "skip" => return self.skip(row, exists_already),
             "rename" => OnConflict::Rename,
             "newer" => OnConflict::KeepNewer,
             "overwrite" => OnConflict::Overwrite,
@@ -353,7 +366,7 @@ impl Transfers {
         dialog.set_default_response(Some("skip"));
         dialog.set_close_response("later");
         match choose(dialog, &self.view).await.as_str() {
-            "skip" => self.queue.skip(row.id, needs_in_place),
+            "skip" => self.skip(row, needs_in_place),
             "write" => {
                 // Each file keeps the earlier decision about replacing it.
                 for on_conflict in [OnConflict::Overwrite, OnConflict::KeepNewer] {
@@ -451,7 +464,11 @@ impl Transfers {
 impl Row {
     fn new(id: JobId, request: Request) -> Rc<Self> {
         let title = gtk::Label::builder()
-            .label(format!("{} → {}", name(&request.source), request.to.name()))
+            .label(format!(
+                "{} → {}",
+                title(&request.sources),
+                request.to.name()
+            ))
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::Middle)
             .build();
@@ -599,12 +616,12 @@ impl Row {
 
     fn refresh_panes(&self) {
         let request = &self.request;
-        let folder = request.target.parent().unwrap_or(Path::new(""));
-        let name = request.target.file_name().map(|name| name.to_owned());
+        let folder = &request.folder;
+        let first = request.sources.first().and_then(|path| path.file_name());
         let target = &request.target_pane;
         // Leave the selection alone where the user is working.
-        let select = name.filter(|_| !target.has_focus());
-        target.refresh_if_showing(&request.to, folder, select);
+        let select = first.filter(|_| !target.has_focus());
+        target.refresh_if_showing(&request.to, folder, select.map(ToOwned::to_owned));
         request
             .other_pane
             .refresh_if_showing(&request.to, folder, None);
@@ -633,6 +650,14 @@ fn needs_decision(failure: &Failure) -> bool {
 fn name(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     name.to_string_lossy().into_owned()
+}
+
+/// What a job copies, in a few words.
+fn title(sources: &[PathBuf]) -> String {
+    match sources {
+        [source] => name(source),
+        _ => format!("{} items", sources.len()),
+    }
 }
 
 fn files(count: u64) -> String {
@@ -668,7 +693,8 @@ fn result(status: &JobStatus, first: Option<&Failure>) -> String {
 }
 
 /// The end of a job without failures.
-fn summary(name: &str, status: &JobStatus) -> String {
+fn summary(sources: &[PathBuf], status: &JobStatus) -> String {
+    let name = title(sources);
     let mut text = match (status.files_total, status.files_done, status.files_skipped) {
         (1, 0, 1) => format!("Skipped {name}"),
         (1, ..) => format!("Copied {name}"),

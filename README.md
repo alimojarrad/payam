@@ -18,7 +18,8 @@ on Debian and Ubuntu.
 cargo run -p payam-gui
 ```
 
-Select a file or folder and press Ctrl+Enter to copy it to the other pane.
+Drag a file or folder to the other pane to copy it, or select it and press
+Ctrl+Enter. You can also drop files from your file manager.
 Right-click it to rename it, delete it or change its permissions.
 
 The command-line tool works without a window:

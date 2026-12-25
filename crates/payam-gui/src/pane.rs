@@ -1,6 +1,7 @@
 //! One half of the window: chooses a location and browses its folders.
 
 mod changes;
+mod drag;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
@@ -12,11 +13,14 @@ use chrono::{DateTime, Local};
 use gtk::{gio, glib};
 use payam_core::{Entry, Error, FileKind};
 
+pub use self::drag::Dropped;
 use crate::location::{Context, Location};
 
 const CHOOSE: &str = "choose";
 const CONNECTING: &str = "connecting";
 const BROWSE: &str = "browse";
+
+type DropHandler = Box<dyn Fn(Dropped)>;
 
 pub struct Pane {
     context: Rc<Context>,
@@ -49,6 +53,9 @@ pub struct Pane {
     /// Whether files are being renamed, deleted and so on.
     changing: Cell<bool>,
     other: RefCell<Weak<Pane>>,
+    /// Whether something from this pane is being dragged.
+    dragging: Cell<bool>,
+    on_drop: RefCell<Option<DropHandler>>,
 }
 
 impl Pane {
@@ -135,6 +142,8 @@ impl Pane {
             loading: Cell::new(false),
             changing: Cell::new(false),
             other: RefCell::default(),
+            dragging: Cell::new(false),
+            on_drop: RefCell::default(),
         });
 
         let on_click = |button: &gtk::Button, action: fn(&Rc<Self>)| {
@@ -184,6 +193,8 @@ impl Pane {
             ("<Control>KP_Enter", this.copy.upcast_ref()),
         ]);
         this.add_actions();
+        this.add_columns();
+        drag::add_to_page(&this, &browse_page);
         this
     }
 
@@ -214,6 +225,11 @@ impl Pane {
 
     pub fn set_other(&self, other: &Rc<Self>) {
         self.other.replace(Rc::downgrade(other));
+    }
+
+    /// Called when files were dropped on this pane.
+    pub fn connect_drop(&self, action: impl Fn(Dropped) + 'static) {
+        self.on_drop.replace(Some(Box::new(action)));
     }
 
     pub fn is_changing(&self) -> bool {
@@ -495,6 +511,30 @@ impl Pane {
         });
     }
 
+    fn add_columns(self: &Rc<Self>) {
+        let pane = Rc::downgrade(self);
+        let name = column(&pane, "Name", true, |entry| {
+            entry.name.to_string_lossy().into_owned()
+        });
+        name.set_expand(true);
+        self.list.append_column(&name);
+        self.list
+            .append_column(&column(&pane, "Size", false, |entry| match entry.kind {
+                FileKind::File => entry
+                    .size
+                    .map_or(String::new(), |size| glib::format_size(size).into()),
+                _ => String::new(),
+            }));
+        self.list
+            .append_column(&column(&pane, "Modified", false, |entry| {
+                entry.modified.map_or(String::new(), |time| {
+                    DateTime::<Local>::from(time)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
+            }));
+    }
+
     fn fill_list(&self) {
         let entries = self.entries.borrow();
         let rows: Vec<_> = entries
@@ -617,6 +657,7 @@ fn browse_page(
     let content = gtk::Overlay::builder().child(&scroller).build();
     content.add_overlay(empty);
     let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    page.add_css_class("drop-pane");
     page.append(top);
     page.append(bottom);
     page.append(&content);
@@ -626,28 +667,16 @@ fn browse_page(
 fn file_list(selection: &gtk::SingleSelection) -> gtk::ColumnView {
     let list = gtk::ColumnView::builder().model(selection).build();
     list.update_property(&[gtk::accessible::Property::Label("Files")]);
-    let name = column("Name", true, |entry| {
-        entry.name.to_string_lossy().into_owned()
-    });
-    name.set_expand(true);
-    list.append_column(&name);
-    list.append_column(&column("Size", false, |entry| match entry.kind {
-        FileKind::File => entry
-            .size
-            .map_or(String::new(), |size| glib::format_size(size).into()),
-        _ => String::new(),
-    }));
-    list.append_column(&column("Modified", false, |entry| {
-        entry.modified.map_or(String::new(), |time| {
-            DateTime::<Local>::from(time)
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
-        })
-    }));
     list
 }
 
-fn column(title: &str, with_icon: bool, text: fn(&Entry) -> String) -> gtk::ColumnViewColumn {
+fn column(
+    pane: &Weak<Pane>,
+    title: &str,
+    with_icon: bool,
+    text: fn(&Entry) -> String,
+) -> gtk::ColumnViewColumn {
+    let pane = pane.clone();
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(move |_, item| {
         let label = gtk::Label::builder()
@@ -665,6 +694,7 @@ fn column(title: &str, with_icon: bool, text: fn(&Entry) -> String) -> gtk::Colu
         }
         cell.append(&label);
         list_item(item).set_child(Some(&cell));
+        drag::add_to_cell(&pane, &cell, list_item(item));
         let click = gtk::GestureClick::builder().button(3).build();
         let item = list_item(item).downgrade();
         click.connect_pressed(move |click, _, x, y| {
@@ -691,14 +721,18 @@ fn column(title: &str, with_icon: bool, text: fn(&Entry) -> String) -> gtk::Colu
         if with_icon {
             let icon = cell.first_child().and_downcast::<gtk::Image>();
             let icon = icon.expect("setup added an icon");
-            icon.set_icon_name(Some(match entry.kind {
-                FileKind::Directory => "folder-symbolic",
-                FileKind::Symlink => "emblem-symbolic-link",
-                FileKind::File | FileKind::Other => "text-x-generic-symbolic",
-            }));
+            icon.set_icon_name(Some(icon_name(&entry)));
         }
     });
     gtk::ColumnViewColumn::new(Some(title), Some(factory))
+}
+
+fn icon_name(entry: &Entry) -> &'static str {
+    match entry.kind {
+        FileKind::Directory => "folder-symbolic",
+        FileKind::Symlink => "emblem-symbolic-link",
+        FileKind::File | FileKind::Other => "text-x-generic-symbolic",
+    }
 }
 
 fn list_item(item: &glib::Object) -> &gtk::ListItem {

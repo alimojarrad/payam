@@ -9,7 +9,7 @@ use gtk::glib;
 use tokio::runtime::Handle;
 
 use crate::location::{Context, Location};
-use crate::pane::Pane;
+use crate::pane::{Dropped, Pane};
 use crate::prompts::choose;
 use crate::transfers::{Request, Transfers};
 
@@ -104,7 +104,16 @@ impl Window {
             let weak = Rc::downgrade(&this);
             this.panes[from].copy.connect_clicked(move |_| {
                 if let Some(this) = weak.upgrade() {
-                    this.start_copy(from);
+                    this.copy_selected(from);
+                }
+            });
+        }
+        for to in 0..2 {
+            let weak = Rc::downgrade(&this);
+            this.panes[to].connect_drop(move |files| {
+                let Some(this) = weak.upgrade() else { return };
+                if let Err(reason) = this.copy(files, to) {
+                    this.panes[to].tell(reason);
                 }
             });
         }
@@ -184,29 +193,44 @@ impl Window {
     }
 
     /// Copies what is selected in one pane to the folder open in the other.
-    fn start_copy(&self, from: usize) {
-        match self.plan_copy(from) {
-            Ok(request) => self.transfers.add(request),
-            Err(reason) => self.panes[from].tell(reason),
+    fn copy_selected(&self, from: usize) {
+        let result = self.selected_files(from);
+        if let Err(reason) = result.and_then(|files| self.copy(files, 1 - from)) {
+            self.panes[from].tell(reason);
         }
     }
 
-    fn plan_copy(&self, from: usize) -> Result<Request, &'static str> {
-        let (source_pane, target_pane) = (&self.panes[from], &self.panes[1 - from]);
-        let (from, folder) = source_pane.place().ok_or("Open a folder first")?;
-        let entry = source_pane.selected();
-        let entry = entry.ok_or("Select a file or folder to copy")?;
-        let target = target_pane.place();
-        let (to, target) = target.ok_or("Open a folder in the other pane first")?;
-        let direction = from.direction_to(&to);
-        Ok(Request {
-            direction: direction.ok_or("Files can't be copied between two servers yet")?,
-            source: folder.join(&entry.name),
-            target: target.join(&entry.name),
-            from,
-            to,
-            target_pane: target_pane.clone(),
-            other_pane: source_pane.clone(),
+    fn selected_files(&self, from: usize) -> Result<Dropped, &'static str> {
+        let pane = &self.panes[from];
+        let (location, folder) = pane.place().ok_or("Open a folder first")?;
+        let entry = pane.selected().ok_or("Select a file or folder to copy")?;
+        let target = self.panes[1 - from].place();
+        let (_, target) = target.ok_or("Open a folder in the other pane first")?;
+        Ok(Dropped {
+            from: location,
+            sources: vec![folder.join(&entry.name)],
+            folder: target,
         })
+    }
+
+    /// Copies files into a folder of the pane `to`.
+    fn copy(&self, files: Dropped, to: usize) -> Result<(), &'static str> {
+        let (target_pane, other_pane) = (&self.panes[to], &self.panes[1 - to]);
+        let (location, _) = target_pane.place().ok_or("Open a folder first")?;
+        let direction = files.from.direction_to(&location);
+        let direction = direction.ok_or(match files.from.is_same_as(&location) {
+            true => "Files can't be copied within a server yet",
+            false => "Files can't be copied between two servers yet",
+        })?;
+        self.transfers.add(Request {
+            direction,
+            sources: files.sources,
+            folder: files.folder,
+            from: files.from,
+            to: location,
+            target_pane: target_pane.clone(),
+            other_pane: other_pane.clone(),
+        });
+        Ok(())
     }
 }
