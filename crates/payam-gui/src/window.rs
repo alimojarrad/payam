@@ -1,6 +1,6 @@
 //! The window: two panes, and the copy between them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -22,6 +22,8 @@ struct Window {
     bar: CopyBar,
     /// The copy under way.
     copy: RefCell<Option<glib::JoinHandle<()>>>,
+    /// Whether the question about closing the window is on screen.
+    asking_to_close: Cell<bool>,
 }
 
 /// One file to copy.
@@ -102,6 +104,7 @@ impl Window {
             panes,
             bar,
             copy: RefCell::default(),
+            asking_to_close: Cell::new(false),
         });
         let weak = Rc::downgrade(&this);
         hidden.connect_toggled(move |button| {
@@ -131,13 +134,65 @@ impl Window {
         // The window holds the last strong reference to its own state.
         let state = this.clone();
         this.window.connect_close_request(move |_| {
-            state.stop_copy();
-            for pane in &state.panes {
-                pane.close();
+            match state.reason_to_stay() {
+                Some(reason) => state.ask_to_close(reason),
+                None => state.shut_down(),
             }
-            glib::Propagation::Proceed
+            glib::Propagation::Stop
         });
         this
+    }
+
+    /// What closing the window would interrupt, if anything.
+    fn reason_to_stay(&self) -> Option<String> {
+        let mut hosts: Vec<String> = Vec::new();
+        for pane in &self.panes {
+            if let Some((location @ Location::Remote(_), _)) = pane.place() {
+                hosts.push(location.name().to_owned());
+            }
+        }
+        hosts.dedup();
+        let connected = match hosts.is_empty() {
+            true => None,
+            false => Some(format!(
+                "You are still connected to {}. Quitting closes the connection.",
+                hosts.join(" and ")
+            )),
+        };
+        let copying = self.copy.borrow().is_some().then(|| {
+            "A file is still being copied. If you stop now, you can copy it again later to continue."
+                .to_owned()
+        });
+        let reasons: Vec<_> = connected.into_iter().chain(copying).collect();
+        (!reasons.is_empty()).then(|| reasons.join("\n\n"))
+    }
+
+    fn ask_to_close(self: &Rc<Self>, reason: String) {
+        if self.asking_to_close.replace(true) {
+            return;
+        }
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let dialog = adw::AlertDialog::new(Some("Quit Payam?"), Some(&reason));
+            dialog.add_responses(&[("cancel", "Cancel"), ("quit", "Quit")]);
+            dialog.set_response_appearance("quit", adw::ResponseAppearance::Destructive);
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_close_response("cancel");
+            let response = choose(dialog, &this.window).await;
+            this.asking_to_close.set(false);
+            if response == "quit" {
+                this.shut_down();
+            }
+        });
+    }
+
+    /// Ends all work and closes the window, without asking.
+    fn shut_down(&self) {
+        self.stop_copy();
+        for pane in &self.panes {
+            pane.close();
+        }
+        self.window.destroy();
     }
 
     /// Copies the file selected in one pane to the folder open in the other.
