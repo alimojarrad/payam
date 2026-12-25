@@ -611,7 +611,7 @@ impl Row {
         let (start, bytes) = *samples.front()?;
         let elapsed = (now - start).as_secs_f64();
         let copied = status.bytes_transferred - bytes;
-        (elapsed >= 0.5).then(|| (copied as f64 / elapsed) as u64)
+        (elapsed >= 0.5).then_some((copied as f64 / elapsed) as u64)
     }
 
     fn refresh_panes(&self) {
