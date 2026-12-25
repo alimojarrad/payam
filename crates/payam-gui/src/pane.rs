@@ -2,6 +2,7 @@
 
 mod changes;
 mod drag;
+mod search;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
@@ -14,11 +15,14 @@ use gtk::{gio, glib};
 use payam_core::{Entry, Error, FileKind};
 
 pub use self::drag::Dropped;
+use self::search::{Search, simplify};
 use crate::location::{Context, Location};
 
 const CHOOSE: &str = "choose";
 const CONNECTING: &str = "connecting";
 const BROWSE: &str = "browse";
+/// The side button of a mouse that goes back in other apps.
+const BACK_BUTTON: u32 = 8;
 
 type DropHandler = Box<dyn Fn(Dropped)>;
 
@@ -41,11 +45,14 @@ pub struct Pane {
     selection: gtk::SingleSelection,
     list: gtk::ColumnView,
     empty: gtk::Label,
+    search: Search,
 
     /// `None` until one is chosen.
     location: RefCell<Option<Location>>,
     folder: RefCell<PathBuf>,
-    entries: RefCell<Vec<Entry>>,
+    /// Everything in the folder, also what is hidden or does not match the
+    /// search, with the names to search in. Kept to be quick while typing.
+    entries: RefCell<Vec<(glib::BoxedAnyObject, String)>>,
     show_hidden: Cell<bool>,
     /// The login or listing under way. A new one replaces it.
     task: RefCell<Option<glib::JoinHandle<()>>>,
@@ -76,7 +83,10 @@ impl Pane {
             .build();
         let leave = icon_button("network-server-symbolic", "");
         let copy = icon_button(copy_icon, "Copy to the Other Pane (Ctrl+Enter)");
-        let up = icon_button("go-up-symbolic", "Parent Folder (Alt+Up)");
+        let up = icon_button(
+            "go-up-symbolic",
+            "Parent Folder (Alt+Up, or Back Button of the Mouse)",
+        );
         let refresh = icon_button("view-refresh-symbolic", "Refresh (F5)");
         let menu = gtk::MenuButton::builder()
             .icon_name("view-more-symbolic")
@@ -94,6 +104,7 @@ impl Pane {
             .can_target(false)
             .visible(false)
             .build();
+        let search = Search::new();
         let top = bar(&[
             name.upcast_ref(),
             busy.upcast_ref(),
@@ -104,9 +115,10 @@ impl Pane {
             up.upcast_ref(),
             refresh.upcast_ref(),
             path.upcast_ref(),
+            search.button.upcast_ref(),
             copy.upcast_ref(),
         ]);
-        let browse_page = browse_page(&top, &bottom, &list, &empty);
+        let browse_page = browse_page(&[&top, &bottom], &search.bar, &list, &empty);
 
         let pages = gtk::Stack::builder()
             .transition_type(gtk::StackTransitionType::Crossfade)
@@ -134,6 +146,7 @@ impl Pane {
             selection,
             list,
             empty,
+            search,
             location: RefCell::default(),
             folder: RefCell::default(),
             entries: RefCell::default(),
@@ -192,8 +205,20 @@ impl Pane {
             ("<Control>Return", this.copy.upcast_ref()),
             ("<Control>KP_Enter", this.copy.upcast_ref()),
         ]);
+        let back = gtk::GestureClick::builder()
+            .button(BACK_BUTTON)
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let weak = Rc::downgrade(&this);
+        back.connect_pressed(move |_, _, _, _| {
+            if let Some(this) = weak.upgrade().filter(|this| this.list.is_mapped()) {
+                this.go_up();
+            }
+        });
+        this.widget.add_controller(back);
         this.add_actions();
         this.add_columns();
+        this.add_search();
         drag::add_to_page(&this, &browse_page);
         this
     }
@@ -331,6 +356,7 @@ impl Pane {
         self.set_loading(false);
         self.location.take();
         self.entries.take();
+        self.search.close();
         self.rows.remove_all();
     }
 
@@ -378,6 +404,11 @@ impl Pane {
                 let mut entries = location.list(&folder).await?;
                 // Creating the sort keys once keeps large folders quick.
                 entries.sort_by_cached_key(sort_key);
+                let with_name = |entry: Entry| {
+                    let name = simplify(&entry.name.to_string_lossy());
+                    (entry, name)
+                };
+                let entries: Vec<_> = entries.into_iter().map(with_name).collect();
                 Ok((folder, entries))
             });
             match listing.await {
@@ -388,11 +419,16 @@ impl Pane {
         });
     }
 
-    fn show_folder(&self, folder: PathBuf, entries: Vec<Entry>, select: Option<&OsStr>) {
+    fn show_folder(&self, folder: PathBuf, entries: Vec<(Entry, String)>, select: Option<&OsStr>) {
         self.path.set_text(&folder.to_string_lossy());
         self.up.set_sensitive(folder.parent().is_some());
         let old_folder = self.folder.replace(folder);
-        self.entries.replace(entries);
+        let entries = entries.into_iter();
+        let entries = entries.map(|(entry, name)| (glib::BoxedAnyObject::new(entry), name));
+        self.entries.replace(entries.collect());
+        if old_folder != *self.folder.borrow() {
+            self.search.close();
+        }
         // If the selected file is gone, its neighbour takes its place.
         let fallback = match old_folder == *self.folder.borrow() {
             true => self.selection.selected(),
@@ -401,12 +437,7 @@ impl Pane {
         let focus = self.list.root().and_then(|root| root.focus());
         let had_focus = focus.is_some_and(|focus| focus.is_ancestor(&self.list));
         self.fill_list();
-        let is_selected = |position: &u32| {
-            let row = self.rows.item(*position);
-            let row = row.and_downcast::<glib::BoxedAnyObject>();
-            row.is_some_and(|row| Some(row.borrow::<Entry>().name.as_os_str()) == select)
-        };
-        let selected = select.and_then(|_| (0..self.rows.n_items()).find(is_selected));
+        let selected = select.and_then(|name| self.find_row(|entry| entry.name == name));
         if let Some(last) = self.rows.n_items().checked_sub(1) {
             let position = selected.unwrap_or(fallback).min(last);
             let mut flags = gtk::ListScrollFlags::SELECT;
@@ -415,6 +446,14 @@ impl Pane {
             }
             self.list.scroll_to(position, None, flags, None);
         }
+    }
+
+    fn find_row(&self, matches: impl Fn(&Entry) -> bool) -> Option<u32> {
+        (0..self.rows.n_items()).find(|position| {
+            let row = self.rows.item(*position);
+            let row = row.and_downcast::<glib::BoxedAnyObject>();
+            row.is_some_and(|row| matches(&row.borrow::<Entry>()))
+        })
     }
 
     /// Goes on with a new session, if this pane shows the same server. The old
@@ -535,19 +574,37 @@ impl Pane {
             }));
     }
 
-    fn fill_list(&self) {
+    /// Shows what is not hidden and matches the search. Returns the position
+    /// of the best match.
+    fn fill_list(&self) -> Option<u32> {
         let entries = self.entries.borrow();
-        let rows: Vec<_> = entries
-            .iter()
-            .filter(|entry| self.show_hidden.get() || !entry.is_hidden())
-            .map(|entry| glib::BoxedAnyObject::new(entry.clone()))
-            .collect();
+        let query = self.search.query();
+        let show_hidden = self.show_hidden.get();
+        let mut best = None;
+        let mut rows = Vec::new();
+        for (row, name) in &*entries {
+            if !show_hidden && row.borrow::<Entry>().is_hidden() {
+                continue;
+            }
+            if let Some(query) = &query {
+                if !name.contains(query) {
+                    continue;
+                }
+                // More likely to be meant than a match further inside.
+                if best.is_none() && name.starts_with(query) {
+                    best = Some(rows.len() as u32);
+                }
+            }
+            rows.push(row.clone());
+        }
         self.empty.set_label(match entries.len() {
             0 => "This folder is empty",
+            _ if query.is_some() => "Nothing found in this folder",
             _ => "This folder only has hidden files",
         });
         self.empty.set_visible(rows.is_empty());
         self.rows.splice(0, self.rows.n_items(), &rows);
+        best.or((query.is_some() && !rows.is_empty()).then_some(0))
     }
 }
 
@@ -645,8 +702,8 @@ fn bar(widgets: &[&gtk::Widget]) -> gtk::Box {
 }
 
 fn browse_page(
-    top: &gtk::Box,
-    bottom: &gtk::Box,
+    bars: &[&gtk::Box],
+    search: &gtk::SearchBar,
     list: &gtk::ColumnView,
     empty: &gtk::Label,
 ) -> gtk::Widget {
@@ -658,8 +715,10 @@ fn browse_page(
     content.add_overlay(empty);
     let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     page.add_css_class("drop-pane");
-    page.append(top);
-    page.append(bottom);
+    for bar in bars {
+        page.append(*bar);
+    }
+    page.append(search);
     page.append(&content);
     page.upcast()
 }
