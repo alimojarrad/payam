@@ -21,8 +21,9 @@ use crate::location::{Context, Location};
 const CHOOSE: &str = "choose";
 const CONNECTING: &str = "connecting";
 const BROWSE: &str = "browse";
-/// The side button of a mouse that goes back in other apps.
+/// The side buttons of a mouse that go back and forward in other apps.
 const BACK_BUTTON: u32 = 8;
+const FORWARD_BUTTON: u32 = 9;
 
 type DropHandler = Box<dyn Fn(Dropped)>;
 
@@ -50,6 +51,8 @@ pub struct Pane {
     /// `None` until one is chosen.
     location: RefCell<Option<Location>>,
     folder: RefCell<PathBuf>,
+    /// The folders that were left for their parents, to go forward to.
+    left: RefCell<Vec<PathBuf>>,
     /// Everything in the folder, also what is hidden or does not match the
     /// search, with the names to search in. Kept to be quick while typing.
     entries: RefCell<Vec<(glib::BoxedAnyObject, String)>>,
@@ -149,6 +152,7 @@ impl Pane {
             search,
             location: RefCell::default(),
             folder: RefCell::default(),
+            left: RefCell::default(),
             entries: RefCell::default(),
             show_hidden: Cell::new(false),
             task: RefCell::default(),
@@ -205,22 +209,28 @@ impl Pane {
             ("<Control>Return", this.copy.upcast_ref()),
             ("<Control>KP_Enter", this.copy.upcast_ref()),
         ]);
-        let back = gtk::GestureClick::builder()
-            .button(BACK_BUTTON)
-            .propagation_phase(gtk::PropagationPhase::Capture)
-            .build();
-        let weak = Rc::downgrade(&this);
-        back.connect_pressed(move |_, _, _, _| {
-            if let Some(this) = weak.upgrade().filter(|this| this.list.is_mapped()) {
-                this.go_up();
-            }
-        });
-        this.widget.add_controller(back);
+        this.add_mouse_button(BACK_BUTTON, Self::go_up);
+        this.add_mouse_button(FORWARD_BUTTON, Self::go_forward);
         this.add_actions();
         this.add_columns();
         this.add_search();
         drag::add_to_page(&this, &browse_page);
         this
+    }
+
+    /// Works anywhere in the pane while a folder is shown.
+    fn add_mouse_button(self: &Rc<Self>, button: u32, action: fn(&Rc<Self>)) {
+        let click = gtk::GestureClick::builder()
+            .button(button)
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let weak = Rc::downgrade(self);
+        click.connect_pressed(move |_, _, _, _| {
+            if let Some(this) = weak.upgrade().filter(|this| this.list.is_mapped()) {
+                action(&this);
+            }
+        });
+        self.widget.add_controller(click);
     }
 
     /// Keys that press a button or, for the path, start editing. They work
@@ -307,6 +317,7 @@ impl Pane {
         self.leave.set_tooltip_text(Some(tooltip));
         self.path.set_text(&folder.to_string_lossy());
         self.folder.replace(folder.clone());
+        self.left.take();
         self.location.replace(Some(location));
         self.pages.set_visible_child_name(BROWSE);
         self.focus(&self.list);
@@ -364,6 +375,14 @@ impl Pane {
         let parent = self.folder.borrow().parent().map(Path::to_owned);
         if let Some(parent) = parent {
             self.go_to(parent, None);
+        }
+    }
+
+    /// Returns to the folder that was open before going up.
+    fn go_forward(self: &Rc<Self>) {
+        let folder = self.left.borrow().last().cloned();
+        if let Some(folder) = folder {
+            self.go_to(folder, None);
         }
     }
 
@@ -427,6 +446,9 @@ impl Pane {
         let entries = entries.map(|(entry, name)| (glib::BoxedAnyObject::new(entry), name));
         self.entries.replace(entries.collect());
         if old_folder != *self.folder.borrow() {
+            let mut left = self.left.borrow_mut();
+            remember_folder(&mut left, &old_folder, &self.folder.borrow());
+            drop(left);
             self.search.close();
         }
         // If the selected file is gone, its neighbour takes its place.
@@ -798,6 +820,17 @@ fn list_item(item: &glib::Object) -> &gtk::ListItem {
     item.downcast_ref().expect("column views use list items")
 }
 
+/// Updates the folders to go forward to, after `old` was left for `new`.
+fn remember_folder(left: &mut Vec<PathBuf>, old: &Path, new: &Path) {
+    if old.parent() == Some(new) {
+        left.push(old.to_owned());
+    } else if left.last().is_some_and(|last| last == new) {
+        left.pop();
+    } else {
+        left.clear();
+    }
+}
+
 /// Folders first, then by name without regard to case.
 fn sort_key(entry: &Entry) -> (bool, String, OsString) {
     (
@@ -819,4 +852,24 @@ fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     let first = chars.next().map(|first| first.to_uppercase().to_string());
     first.unwrap_or_default() + chars.as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn going_forward_retraces_the_way_up() {
+        let mut left = Vec::new();
+        let mut go = |old: &str, new: &str| {
+            remember_folder(&mut left, Path::new(old), Path::new(new));
+            left.last().map(|last| last.to_str().unwrap().to_owned())
+        };
+        assert_eq!(go("/a/b/c", "/a/b").as_deref(), Some("/a/b/c"));
+        assert_eq!(go("/a/b", "/a").as_deref(), Some("/a/b"));
+        assert_eq!(go("/a", "/a/b").as_deref(), Some("/a/b/c"));
+        assert_eq!(go("/a/b", "/a").as_deref(), Some("/a/b"));
+        // Somewhere else, so there is no way forward any more.
+        assert_eq!(go("/a", "/a/x"), None);
+    }
 }

@@ -71,7 +71,7 @@ Started before phase 3, to try the app and its login prompts early.
       files on this computer
 - [ ] Drag files from a server straight to the desktop's file manager
 - [x] Search the open folder by typing
-- [x] Parent folder with the side button of the mouse
+- [x] Parent folder and back again with the side buttons of the mouse
 - [ ] Folders with 50,000 entries stay smooth
 - [ ] Early Flatpak build to test access to keys and the agent
 
