@@ -17,4 +17,9 @@ thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["process", "rt", "io-util", "time", "macros", "net", "sync"] }
 
 [dev-dependencies]
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+
+# Compares Payam with sftp and rsync: cargo bench -p payam-core -- --help
+[[bench]]
+name = "transfer"
+harness = false

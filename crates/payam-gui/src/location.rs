@@ -6,16 +6,19 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+use gtk::prelude::*;
 use payam_core::{
-    ConnectOptions, Connection, Entry, Error, Outcome, Progress, SftpSession, TransferOptions,
-    local,
+    ConnectOptions, Connection, Direction, Entry, Error, PromptHandler, SftpSession, local,
 };
 use tokio::runtime::Handle;
+use tokio::sync::mpsc;
+
+use crate::prompts;
 
 /// What all panes share.
 pub struct Context {
     pub runtime: Handle,
-    pub ssh_config: Option<PathBuf>,
+    ssh_config: Option<PathBuf>,
     /// Open logins by host, so that a second pane need not log in again.
     logins: RefCell<HashMap<String, Weak<Login>>>,
 }
@@ -29,14 +32,51 @@ impl Context {
         }
     }
 
-    pub fn login(&self, host: &str) -> Option<Arc<Login>> {
+    fn login(&self, host: &str) -> Option<Arc<Login>> {
         self.logins.borrow().get(host)?.upgrade()
     }
 
-    pub fn remember(&self, login: &Arc<Login>) {
+    fn remember(&self, login: &Arc<Login>) {
         let mut logins = self.logins.borrow_mut();
         logins.retain(|_, login| login.strong_count() > 0);
         logins.insert(login.host.clone(), Arc::downgrade(login));
+    }
+
+    /// Opens a session on `host` and finds the home folder. Uses an open login
+    /// if there is one that works; otherwise asks for passwords over `parent`.
+    pub async fn connect(
+        &self,
+        host: &str,
+        parent: &impl IsA<gtk::Widget>,
+    ) -> Result<(Arc<Remote>, PathBuf), Error> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let options = ConnectOptions {
+            config_file: self.ssh_config.clone(),
+            prompt_handler: Some(PromptHandler {
+                helper: std::env::current_exe().map_err(Error::SshNotRunnable)?,
+                prompts: sender,
+            }),
+        };
+        let prompts = prompts::show_all(parent.clone(), host.to_owned(), receiver);
+        let shared = self.login(host);
+        let host = host.to_owned();
+        let login = self.in_background(async move {
+            if let Some(login) = shared {
+                // If that login no longer works, start a new one.
+                if let Ok(opened) = Location::remote(login).await {
+                    return Ok(opened);
+                }
+            }
+            Location::remote(Login::open(&host, options).await?).await
+        });
+        tokio::pin!(login);
+        let (remote, home) = tokio::select! {
+            result = &mut login => result,
+            // The questions are over, but the login may not be.
+            () = prompts => login.await,
+        }?;
+        self.remember(&remote.login);
+        Ok((remote, home))
     }
 
     /// Runs `work` on the other threads. Dropping the result cancels it.
@@ -99,6 +139,12 @@ pub struct Login {
     connection: ClosedElsewhere<Connection>,
 }
 
+impl AsRef<Connection> for Login {
+    fn as_ref(&self) -> &Connection {
+        &self.connection
+    }
+}
+
 impl Login {
     /// Must be called on the runtime.
     pub async fn open(host: &str, options: ConnectOptions) -> Result<Arc<Self>, Error> {
@@ -142,8 +188,19 @@ impl Location {
     pub fn is_same_as(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Local, Self::Local) => true,
-            (Self::Remote(a), Self::Remote(b)) => Arc::ptr_eq(&a.login, &b.login),
+            // Also after logging in again.
+            (Self::Remote(a), Self::Remote(b)) => a.login.host == b.login.host,
             _ => false,
+        }
+    }
+
+    /// `None` between two servers, which is planned for a later phase.
+    pub fn direction_to(&self, other: &Self) -> Option<Direction> {
+        match (self, other) {
+            (Self::Local, Self::Local) => Some(Direction::Local),
+            (Self::Remote(from), Self::Local) => Some(Direction::Download(from.login.clone())),
+            (Self::Local, Self::Remote(to)) => Some(Direction::Upload(to.login.clone())),
+            (Self::Remote(_), Self::Remote(_)) => None,
         }
     }
 
@@ -193,48 +250,6 @@ impl Location {
         match self {
             Self::Local => local::delete(path).await,
             Self::Remote(remote) => remote.sftp.delete(path).await,
-        }
-    }
-}
-
-/// How a file gets from one location to another.
-#[derive(Clone)]
-pub enum Route {
-    Local,
-    Download(Arc<Login>),
-    Upload(Arc<Login>),
-}
-
-impl Route {
-    /// `None` between two servers, which is planned for a later phase.
-    pub fn between(from: &Location, to: &Location) -> Option<Self> {
-        match (from, to) {
-            (Location::Local, Location::Local) => Some(Self::Local),
-            (Location::Remote(from), Location::Local) => Some(Self::Download(from.login.clone())),
-            (Location::Local, Location::Remote(to)) => Some(Self::Upload(to.login.clone())),
-            (Location::Remote(_), Location::Remote(_)) => None,
-        }
-    }
-
-    /// Copies a file in a session of its own, so that browsing stays quick
-    /// and cancelling cannot disturb a pane. Must be called on the runtime.
-    pub async fn copy(
-        &self,
-        source: &Path,
-        target: &Path,
-        options: &TransferOptions,
-        progress: impl FnMut(Progress),
-    ) -> Result<Outcome, Error> {
-        match self {
-            Self::Local => local::copy(source, target, options, progress).await,
-            Self::Download(login) => {
-                let sftp = ClosedElsewhere::new(login.connection.sftp().await?);
-                sftp.download(source, target, options, progress).await
-            }
-            Self::Upload(login) => {
-                let sftp = ClosedElsewhere::new(login.connection.sftp().await?);
-                sftp.upload(source, target, options, progress).await
-            }
         }
     }
 }

@@ -27,15 +27,13 @@ impl SftpSession {
         if self.sftp.info(path, false).await.map_err(failed)?.is_some() {
             return Err(already_exists(path));
         }
-        let created = self.sftp.fs().create_dir(path).await;
-        created.map_err(|e| failed(io_error(e)))
+        self.sftp.create_folder(path).await.map_err(failed)
     }
 
     /// Sets the permission bits, such as `0o644`. Follows links.
     pub async fn set_mode(&self, path: &Path, mode: u32) -> Result<(), Error> {
-        let mode = (mode as u16 & 0o7777).into();
-        let result = self.sftp.fs().set_permissions(path, mode).await;
-        result.map_err(|e| change_error("change the permissions of", path, io_error(e)))
+        let result = self.sftp.set_path_mode(path, mode).await;
+        result.map_err(|e| change_error("change the permissions of", path, e))
     }
 
     /// Deletes a file, or a folder with everything in it. Links are deleted,

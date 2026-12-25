@@ -10,11 +10,9 @@ use std::rc::{Rc, Weak};
 use adw::prelude::*;
 use chrono::{DateTime, Local};
 use gtk::{gio, glib};
-use payam_core::{ConnectOptions, Entry, Error, FileKind, PromptHandler};
-use tokio::sync::mpsc;
+use payam_core::{Entry, Error, FileKind};
 
-use crate::location::{Context, Location, Login};
-use crate::prompts;
+use crate::location::{Context, Location};
 
 const CHOOSE: &str = "choose";
 const CONNECTING: &str = "connecting";
@@ -289,8 +287,8 @@ impl Pane {
 
         let this = self.clone();
         self.start(async move {
-            match this.open_remote(&host).await {
-                Ok((location, home)) => this.show_location(location, home),
+            match this.context.connect(&host, &this.widget).await {
+                Ok((remote, home)) => this.show_location(Location::Remote(remote), home),
                 Err(error) => {
                     this.leave();
                     if !matches!(error, Error::Cancelled) {
@@ -300,37 +298,6 @@ impl Pane {
                 }
             }
         });
-    }
-
-    async fn open_remote(&self, host: &str) -> Result<(Location, PathBuf), Error> {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let options = ConnectOptions {
-            config_file: self.context.ssh_config.clone(),
-            prompt_handler: Some(PromptHandler {
-                helper: std::env::current_exe().map_err(Error::SshNotRunnable)?,
-                prompts: sender,
-            }),
-        };
-        let prompts = prompts::show_all(self.widget.clone(), host.to_owned(), receiver);
-        let shared = self.context.login(host);
-        let host = host.to_owned();
-        let login = self.context.in_background(async move {
-            if let Some(login) = shared {
-                // If that login no longer works, start a new one.
-                if let Ok(opened) = Location::remote(login).await {
-                    return Ok(opened);
-                }
-            }
-            Location::remote(Login::open(&host, options).await?).await
-        });
-        tokio::pin!(login);
-        let (remote, home) = tokio::select! {
-            result = &mut login => result,
-            // The questions are over, but the login may not be.
-            () = prompts => login.await,
-        }?;
-        self.context.remember(&remote.login);
-        Ok((Location::Remote(remote), home))
     }
 
     /// Leaves the location, or stops connecting, to choose another one.
@@ -431,6 +398,16 @@ impl Pane {
                 flags |= gtk::ListScrollFlags::FOCUS;
             }
             self.list.scroll_to(position, None, flags, None);
+        }
+    }
+
+    /// Goes on with a new session, if this pane shows the same server. The old
+    /// one may have been lost.
+    pub fn renew(&self, new: &Location) {
+        if let Some(location) = &mut *self.location.borrow_mut() {
+            if location.is_same_as(new) {
+                *location = new.clone();
+            }
         }
     }
 

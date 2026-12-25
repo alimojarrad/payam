@@ -1,6 +1,7 @@
 mod location;
 mod pane;
 mod prompts;
+mod transfers;
 mod window;
 
 use std::path::PathBuf;

@@ -2,13 +2,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use futures_util::{StreamExt, pin_mut};
 use openssh_sftp_client::Sftp;
 use openssh_sftp_client::metadata::FileType;
 use tokio::process::Child;
 
 use crate::Error;
-use crate::place::io_error;
+use crate::place::{Place, io_error};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
@@ -71,31 +70,11 @@ impl SftpSession {
     /// Relative paths start at the folder the server puts the user in, which
     /// is normally their home folder.
     pub async fn list(&self, path: &Path) -> Result<Vec<Entry>, Error> {
-        let failed = |error| Error::List {
+        let entries = self.sftp.list(path).await;
+        entries.map_err(|source| Error::List {
             path: path.to_owned(),
-            source: io_error(error),
-        };
-        let dir = self.sftp.fs().open_dir(path).await.map_err(failed)?;
-        let items = dir.read_dir();
-        pin_mut!(items);
-
-        let mut entries = Vec::new();
-        while let Some(item) = items.next().await {
-            let item = item.map_err(failed)?;
-            let name = item.filename().as_os_str();
-            if name == "." || name == ".." {
-                continue;
-            }
-            let metadata = item.metadata();
-            entries.push(Entry {
-                name: name.to_owned(),
-                kind: kind(item.file_type()),
-                size: metadata.len(),
-                mode: metadata.permissions().map(|p| p.as_raw().bits() & 0o7777),
-                modified: metadata.modified().map(|time| time.as_system_time()),
-            });
-        }
-        Ok(entries)
+            source,
+        })
     }
 }
 

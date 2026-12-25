@@ -8,14 +8,15 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::BytesMut;
+use futures_util::{StreamExt, pin_mut};
 use openssh_sftp_client::error::SftpErrorKind;
 use openssh_sftp_client::file::File as SftpFile;
 use openssh_sftp_client::metadata::{MetaData, MetaDataBuilder};
 use openssh_sftp_client::{Error as SftpError, Sftp, UnixTimeStamp};
 use tokio::io::AsyncSeekExt;
 
-use crate::FileKind;
 use crate::listing::kind;
+use crate::{Entry, FileKind};
 
 /// Partial files are private until they are complete.
 pub(crate) const PARTIAL_MODE: u32 = 0o600;
@@ -58,8 +59,17 @@ pub(crate) trait Place {
     async fn replace(&self, from: &Path, to: &Path, backup: &Path) -> io::Result<()>;
     /// Moves a file to an unused name. Returns `false` if it is taken.
     async fn move_to_new(&self, from: &Path, to: &Path) -> io::Result<bool>;
-    /// Puts back the old file if `replace` was interrupted halfway.
-    async fn recover(&self, path: &Path, backup: &Path) -> io::Result<()>;
+    /// Puts back the old file if `replace` was interrupted halfway. Returns
+    /// whether it did.
+    async fn recover(&self, path: &Path, backup: &Path) -> io::Result<bool>;
+
+    /// The items in a folder, without `.` and `..`.
+    async fn list(&self, path: &Path) -> io::Result<Vec<Entry>>;
+    async fn create_folder(&self, path: &Path) -> io::Result<()>;
+    /// Follows links.
+    async fn set_path_mode(&self, path: &Path, mode: u32) -> io::Result<()>;
+    /// Creates a link that points to `content`.
+    async fn create_link(&self, content: &Path, path: &Path) -> io::Result<()>;
 }
 
 pub(crate) struct Local;
@@ -223,8 +233,49 @@ impl Place for Local {
         .await
     }
 
-    async fn recover(&self, _path: &Path, _backup: &Path) -> io::Result<()> {
-        Ok(()) // Replacing a local file is a single step.
+    async fn recover(&self, _path: &Path, _backup: &Path) -> io::Result<bool> {
+        Ok(false) // Replacing a local file is a single step.
+    }
+
+    async fn list(&self, path: &Path) -> io::Result<Vec<Entry>> {
+        let path = path.to_owned();
+        blocking(move || {
+            let mut entries = Vec::new();
+            for item in std::fs::read_dir(path)? {
+                let item = item?;
+                // Describes a link itself, not what it points to.
+                let info = match item.metadata() {
+                    Ok(metadata) => Some(local_info(&metadata)),
+                    // Deleted since the folder was read.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(_) => None,
+                };
+                entries.push(Entry {
+                    name: item.file_name(),
+                    kind: info.map_or(FileKind::Other, |info| info.kind),
+                    size: info.map(|info| info.size),
+                    mode: info.and_then(|info| info.mode),
+                    modified: info.and_then(|info| info.modified),
+                });
+            }
+            Ok(entries)
+        })
+        .await
+    }
+
+    async fn create_folder(&self, path: &Path) -> io::Result<()> {
+        let path = path.to_owned();
+        blocking(move || std::fs::create_dir(path)).await
+    }
+
+    async fn set_path_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+        let path = path.to_owned();
+        blocking(move || std::fs::set_permissions(path, Permissions::from_mode(mode))).await
+    }
+
+    async fn create_link(&self, content: &Path, path: &Path) -> io::Result<()> {
+        let (content, path) = (content.to_owned(), path.to_owned());
+        blocking(move || std::os::unix::fs::symlink(content, path)).await
     }
 }
 
@@ -332,7 +383,9 @@ impl Place for Sftp {
     async fn write_at(&self, file: &Self::File, offset: u64, data: BytesMut) -> io::Result<()> {
         let mut file = file.clone();
         file.seek(io::SeekFrom::Start(offset)).await?;
-        file.write_all(&data).await.map_err(io_error)
+        // Sends the data without copying it into the library's own buffer.
+        let written = file.write_all_zero_copy(&mut [data.freeze()]).await;
+        written.map_err(io_error)
     }
 
     async fn set_len(&self, file: &Self::File, len: u64) -> io::Result<()> {
@@ -407,11 +460,50 @@ impl Place for Sftp {
         Ok(true)
     }
 
-    async fn recover(&self, path: &Path, backup: &Path) -> io::Result<()> {
+    async fn recover(&self, path: &Path, backup: &Path) -> io::Result<bool> {
         if !self.support_posix_rename() && exists(self.info(backup, false).await) {
             self.fs().rename(backup, path).await.map_err(io_error)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
+    }
+
+    async fn list(&self, path: &Path) -> io::Result<Vec<Entry>> {
+        let dir = self.fs().open_dir(path).await.map_err(io_error)?;
+        let items = dir.read_dir();
+        pin_mut!(items);
+
+        let mut entries = Vec::new();
+        while let Some(item) = items.next().await {
+            let item = item.map_err(io_error)?;
+            let name = item.filename().as_os_str();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let metadata = item.metadata();
+            entries.push(Entry {
+                name: name.to_owned(),
+                kind: kind(item.file_type()),
+                size: metadata.len(),
+                mode: metadata.permissions().map(|p| p.as_raw().bits() & 0o7777),
+                modified: metadata.modified().map(|time| time.as_system_time()),
+            });
+        }
+        Ok(entries)
+    }
+
+    async fn create_folder(&self, path: &Path) -> io::Result<()> {
+        self.fs().create_dir(path).await.map_err(io_error)
+    }
+
+    async fn set_path_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+        let mode = (mode as u16 & 0o7777).into();
+        let result = self.fs().set_permissions(path, mode).await;
+        result.map_err(io_error)
+    }
+
+    async fn create_link(&self, content: &Path, path: &Path) -> io::Result<()> {
+        self.fs().symlink(content, path).await.map_err(io_error)
     }
 }
 

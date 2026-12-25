@@ -108,7 +108,10 @@ impl Connection {
 
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
-        match Sftp::new(stdin, stdout, SftpOptions::new()).await {
+        // By default the library holds requests back for a moment, which adds
+        // up when many small files each need several.
+        let options = SftpOptions::new().flush_interval(std::time::Duration::ZERO);
+        match Sftp::new(stdin, stdout, options).await {
             Ok(sftp) => Ok(SftpSession::new(sftp, self.host.clone(), child)),
             Err(error) => {
                 // Let ssh finish writing its own, more useful, explanation.
@@ -144,6 +147,12 @@ impl Connection {
             command.args(["-o", option]);
         }
         command
+    }
+}
+
+impl AsRef<Self> for Connection {
+    fn as_ref(&self) -> &Self {
+        self
     }
 }
 

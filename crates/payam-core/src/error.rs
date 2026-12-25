@@ -63,6 +63,35 @@ pub enum Error {
 
     #[error("{} changed while it was being copied", path.display())]
     SourceChanged { path: PathBuf },
+
+    #[error("{} is in the way of a folder", path.display())]
+    NotAFolder { path: PathBuf },
+
+    #[error("{} cannot be copied into itself", path.display())]
+    IntoItself { path: PathBuf },
+
+    /// The queue stopped this file on request; it can continue later.
+    #[error("the transfer was paused")]
+    Paused,
+}
+
+impl Error {
+    /// Whether every other file would fail too, because the connection is lost
+    /// or this computer's disk is full.
+    pub fn affects_everything(&self) -> bool {
+        use std::io::ErrorKind;
+        match self {
+            Self::SshNotRunnable(_) | Self::ControlDir(_) | Self::SftpStart { .. } => true,
+            Self::List { source, .. }
+            | Self::Read { source, .. }
+            | Self::Write { source, .. }
+            | Self::Change { source, .. } => matches!(
+                source.kind(),
+                ErrorKind::ConnectionAborted | ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+            ),
+            _ => false,
+        }
+    }
 }
 
 /// Relative paths can have an empty parent.

@@ -10,14 +10,16 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use futures_util::{StreamExt, TryStreamExt, stream};
+use tokio::sync::{Semaphore, watch};
 
 use crate::place::{Info, Local, PARTIAL_MODE, Place, whole_seconds};
 use crate::{Error, FileKind, SftpSession};
 
-const CHUNK: usize = 128 * 1024;
+pub(crate) const CHUNK: usize = 128 * 1024;
 const CHUNKS_IN_FLIGHT: usize = 64;
 /// Chunks can be written out of order, so the last part of a partial file may
 /// have holes. Never more than this, because a chunk only starts once all but
@@ -48,6 +50,54 @@ pub struct TransferOptions {
     /// Write directly into an existing file if its folder does not allow new
     /// ones. An interruption then leaves that file damaged, so ask first.
     pub allow_in_place: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stop {
+    No,
+    /// Partial files are needed again soon.
+    Pause,
+    /// Only large partial files are worth keeping.
+    Cancel,
+}
+
+/// Files up to this size start again after they were cancelled.
+const NOT_WORTH_KEEPING: u64 = 4 * 1024 * 1024;
+
+/// Lets a queue limit and stop the files it copies at the same time.
+#[derive(Clone)]
+pub(crate) struct Control {
+    /// Chunks that may be in memory at once, over all files.
+    pub chunks: Arc<Semaphore>,
+    pub stop: watch::Receiver<Stop>,
+    /// The connection was lost during an earlier attempt, so the file may be
+    /// complete without us knowing.
+    pub may_be_done: bool,
+}
+
+impl Default for Control {
+    fn default() -> Self {
+        Self {
+            chunks: Arc::new(Semaphore::new(CHUNKS_IN_FLIGHT)),
+            stop: watch::channel(Stop::No).1,
+            may_be_done: false,
+        }
+    }
+}
+
+impl Control {
+    async fn stopped(&self) {
+        if self
+            .stop
+            .clone()
+            .wait_for(|stop| *stop != Stop::No)
+            .await
+            .is_err()
+        {
+            // Nobody is left who could stop it.
+            std::future::pending().await
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +146,7 @@ impl SftpSession {
             (&self.sftp, self.host.as_bytes(), remote),
             (&Local, local),
             options,
+            &Control::default(),
             progress,
         )
         .await
@@ -115,6 +166,7 @@ impl SftpSession {
             (&Local, b"", &source),
             (&self.sftp, remote),
             options,
+            &Control::default(),
             progress,
         )
         .await
@@ -146,6 +198,7 @@ pub(crate) async fn copy_file<S: Place, D: Place>(
     (from, host, source): (&S, &[u8], &Path),
     (to, requested): (&D, &Path),
     options: &TransferOptions,
+    control: &Control,
     progress: impl FnMut(Progress),
 ) -> Result<Outcome, Error> {
     let reading = |e| read_error(source, e);
@@ -174,13 +227,24 @@ pub(crate) async fn copy_file<S: Place, D: Place>(
     let backup = target.with_file_name(format!(".payam-{:032x}.old", hash(&[name.as_bytes()])));
     let partial = target.with_file_name(partial_name(host, source, &info, name));
     if existing.is_none() {
-        to.recover(&target, &backup).await.map_err(writing)?;
-        existing = to.info(&target, false).await.map_err(writing)?;
+        let recovered = to.recover(&target, &backup).await.map_err(writing)?;
+        if recovered {
+            existing = to.info(&target, false).await.map_err(writing)?;
+        }
     }
 
     if let Some(old) = existing {
         if old.kind != FileKind::File {
             return Err(not_a_file(&target));
+        }
+        if control.may_be_done && looks_the_same(&info, &old) {
+            // The partial file can be left if only its deletion was missing.
+            let _ = to.remove(&partial).await;
+            return Ok(Outcome::Copied {
+                path: target,
+                resumed_from: info.size,
+                warnings: Vec::new(),
+            });
         }
         match options.on_conflict {
             OnConflict::Fail => return Err(Error::AlreadyExists { path: target }),
@@ -203,10 +267,14 @@ pub(crate) async fn copy_file<S: Place, D: Place>(
                 });
             }
             let output = to.open_writable(&target).await.map_err(writing)?;
-            input.copy_data(to, &output, &target, 0, progress).await?;
+            input
+                .copy_data(to, &output, &target, 0, control, progress)
+                .await?;
             to.set_len(&output, info.size).await.map_err(writing)?;
             input.check_unchanged().await?;
-            let warnings = finish(to, &output, &info, None).await.map_err(writing)?;
+            let warnings = finish(to, &output, &info, None, true)
+                .await
+                .map_err(writing)?;
             return Ok(Outcome::Copied {
                 path: target,
                 resumed_from: 0,
@@ -216,9 +284,16 @@ pub(crate) async fn copy_file<S: Place, D: Place>(
         Err(e) => return Err(writing(e)),
     };
 
-    input
-        .copy_data(to, &output, &target, start, progress)
-        .await?;
+    let copied = input
+        .copy_data(to, &output, &target, start, control, progress)
+        .await;
+    if let Err(error) = copied {
+        let is_cancelled = *control.stop.borrow() == Stop::Cancel;
+        if is_cancelled && info.size <= NOT_WORTH_KEEPING {
+            let _ = to.remove(&partial).await;
+        }
+        return Err(error);
+    }
     if let Err(error) = input.check_unchanged().await {
         if matches!(error, Error::SourceChanged { .. }) {
             let _ = to.remove(&partial).await;
@@ -232,7 +307,7 @@ pub(crate) async fn copy_file<S: Place, D: Place>(
         mode: mode.map(|mode| mode & 0o777),
         owner: existing.and_then(|old| old.owner),
     };
-    let warnings = finish(to, &output, &info, Some(attributes))
+    let warnings = finish(to, &output, &info, Some(attributes), existing.is_some())
         .await
         .map_err(writing)?;
 
@@ -260,6 +335,65 @@ pub(crate) async fn copy_file<S: Place, D: Place>(
     })
 }
 
+/// Copies a link itself, not what it points to.
+pub(crate) async fn copy_link<S: Place, D: Place>(
+    (from, source): (&S, &Path),
+    (to, requested): (&D, &Path),
+    options: &TransferOptions,
+) -> Result<Outcome, Error> {
+    let reading = |e| read_error(source, e);
+    let writing = |e| write_error(requested, e);
+    let content = from.read_link(source).await.map_err(reading)?;
+    let mut target = requested.to_owned();
+    let copied = |path| {
+        Ok(Outcome::Copied {
+            path,
+            resumed_from: 0,
+            warnings: Vec::new(),
+        })
+    };
+
+    if let Some(old) = to.info(&target, false).await.map_err(writing)? {
+        if old.kind == FileKind::Symlink && to.read_link(&target).await.map_err(writing)? == content
+        {
+            return copied(target);
+        }
+        if old.kind != FileKind::Symlink && old.kind != FileKind::File {
+            return Err(Error::NotAFile { path: target });
+        }
+        let replace = match options.on_conflict {
+            OnConflict::Fail => return Err(Error::AlreadyExists { path: target }),
+            OnConflict::Skip => return Ok(Outcome::Skipped),
+            OnConflict::Rename => {
+                target = unused_name(to, &target).await.map_err(writing)?;
+                false
+            }
+            OnConflict::Overwrite => true,
+            OnConflict::KeepNewer => {
+                let info = from.info(source, false).await.map_err(reading)?;
+                if !info.is_some_and(|info| is_newer(&info, &old)) {
+                    return Ok(Outcome::Skipped);
+                }
+                true
+            }
+        };
+        if replace {
+            let id = hash(&[target.as_os_str().as_bytes()]);
+            let new = target.with_file_name(format!(".payam-{id:032x}.link"));
+            let backup = target.with_file_name(format!(".payam-{id:032x}.old"));
+            // Left by an attempt that was interrupted.
+            let _ = to.remove(&new).await;
+            to.create_link(&content, &new).await.map_err(writing)?;
+            let replaced = to.replace(&new, &target, &backup).await;
+            replaced.map_err(writing)?;
+            return copied(target);
+        }
+    }
+    let created = to.create_link(&content, &target).await;
+    created.map_err(writing)?;
+    copied(target)
+}
+
 struct Source<'a, S: Place> {
     place: &'a S,
     path: &'a Path,
@@ -280,6 +414,7 @@ impl<S: Place> Source<'_, S> {
         output: &D::File,
         target: &Path,
         start: u64,
+        control: &Control,
         mut progress: impl FnMut(Progress),
     ) -> Result<(), Error> {
         let total = self.info.size;
@@ -289,6 +424,7 @@ impl<S: Place> Source<'_, S> {
         // Finishing chunks in order is what keeps UNCERTAIN_TAIL true.
         let chunks = stream::iter((start..total).step_by(CHUNK))
             .map(|offset| async move {
+                let _permit = control.chunks.acquire().await.expect("never closed");
                 let len = (total - offset).min(CHUNK as u64) as usize;
                 let data = self.place.read_at(&self.file, offset, len).await;
                 let data = data.map_err(|e| read_error(self.path, e))?;
@@ -301,7 +437,16 @@ impl<S: Place> Source<'_, S> {
             })
             .buffered(CHUNKS_IN_FLIGHT);
         let mut chunks = pin!(chunks);
-        while let Some(copied) = chunks.try_next().await? {
+        let mut stopped = pin!(control.stopped());
+        // A single chunk is faster to finish than to start again.
+        let can_stop = total - start > CHUNK as u64;
+        loop {
+            let copied = tokio::select! {
+                biased;
+                () = &mut stopped, if can_stop => return Err(Error::Paused),
+                copied = chunks.try_next() => copied?,
+            };
+            let Some(copied) = copied else { break };
             done += copied;
             progress(Progress { done, total });
         }
@@ -334,6 +479,7 @@ async fn finish<D: Place>(
     output: &D::File,
     source: &Info,
     attributes: Option<Attributes>,
+    sync: bool,
 ) -> io::Result<Vec<Warning>> {
     let written = to.file_info(output).await?;
     if written.size != source.size {
@@ -367,19 +513,31 @@ async fn finish<D: Place>(
         let result = to.set_modified(output, time).await;
         warn_if_failed(result, Warning::ModifiedTimeNotSet)?;
     }
-    to.sync(output).await?;
+    // If the power fails, a file that was not saved to the disk can be empty
+    // despite its final name. That must not happen to a file that had content
+    // before. For new files it would cost too much: many disks save only a few
+    // hundred files per second, and the source is still there.
+    if sync {
+        to.sync(output).await?;
+    }
     Ok(warnings)
 }
 
 /// Opens or creates the partial file and says where to continue.
 async fn open_partial<D: Place>(to: &D, path: &Path, source: &Info) -> io::Result<(D::File, u64)> {
-    if let Some(old) = to.info(path, false).await? {
-        if can_resume(&old, source) {
-            let start = old.size.saturating_sub(UNCERTAIN_TAIL);
-            return Ok((to.open_writable(path).await?, start));
-        }
-        to.remove(path).await?;
+    let taken = match to.create(path).await {
+        Ok(file) => return Ok((file, 0)),
+        Err(error) => error,
+    };
+    // Servers don't say clearly that the name is taken.
+    let Some(old) = to.info(path, false).await? else {
+        return Err(taken);
+    };
+    if can_resume(&old, source) {
+        let start = old.size.saturating_sub(UNCERTAIN_TAIL);
+        return Ok((to.open_writable(path).await?, start));
     }
+    to.remove(path).await?;
     Ok((to.create(path).await?, 0))
 }
 
@@ -393,6 +551,14 @@ fn can_resume(partial: &Info, source: &Info) -> bool {
         // Finished files get the source's time. One that still has its partial
         // name may also be linked to the final name, so don't write to it.
         && partial.modified.and_then(whole_seconds) != source.modified.and_then(whole_seconds)
+}
+
+/// Finished files have the size and time of their source.
+fn looks_the_same(source: &Info, existing: &Info) -> bool {
+    let seconds = |info: &Info| info.modified.and_then(whole_seconds);
+    source.size == existing.size
+        && seconds(source).is_some()
+        && seconds(source) == seconds(existing)
 }
 
 fn is_newer(source: &Info, existing: &Info) -> bool {

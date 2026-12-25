@@ -11,10 +11,13 @@ mod listing;
 pub mod local;
 mod place;
 mod prompt;
+mod queue;
+mod striped;
 mod transfer;
 
 pub use connection::{ConnectOptions, Connection};
 pub use error::Error;
 pub use listing::{Entry, FileKind, SftpSession};
 pub use prompt::{Prompt, PromptHandler, PromptKind, run_prompt_helper};
+pub use queue::{Direction, Failure, JobId, JobState, JobStatus, Queue, SharedConnection};
 pub use transfer::{OnConflict, Outcome, Progress, TransferOptions, Warning};

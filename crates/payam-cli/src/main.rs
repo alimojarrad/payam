@@ -1,14 +1,15 @@
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chrono::{DateTime, Local};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use payam_core::{
-    ConnectOptions, Connection, Entry, Error, FileKind, OnConflict, Outcome, Progress,
-    TransferOptions, Warning,
+    ConnectOptions, Connection, Direction, Entry, Error, FileKind, JobState, JobStatus, OnConflict,
+    Outcome, Progress, Queue, TransferOptions, Warning,
 };
 
 /// Test Payam's transfer engine from the command line.
@@ -34,7 +35,7 @@ enum Command {
         #[arg(short, long)]
         all: bool,
     },
-    /// Download a file; run it again to resume an interrupted download
+    /// Download a file or folder; run it again to resume an interrupted download
     Get {
         /// HOST:PATH
         source: String,
@@ -46,7 +47,7 @@ enum Command {
         #[command(flatten)]
         options: CopyOptions,
     },
-    /// Upload a file; run it again to resume an interrupted upload
+    /// Upload a file or folder; run it again to resume an interrupted upload
     Put {
         source: PathBuf,
 
@@ -144,6 +145,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
             let connection = Connection::open(host, connect).await?;
             let sftp = connection.sftp().await?;
+            if sftp.is_folder(remote).await? {
+                drop(sftp);
+                let direction = Direction::Download(Arc::new(connection));
+                return copy_folder(direction, remote, &target, options).await;
+            }
             let mut meter = Meter::new();
             let result = sftp
                 .download(remote, &target, &options.into(), |p| meter.show(p))
@@ -164,6 +170,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             if ends_with_slash(remote.as_os_str()) || sftp.is_folder(&remote).await? {
                 remote.push(name);
             }
+            if source.is_dir() {
+                drop(sftp);
+                let direction = Direction::Upload(Arc::new(connection));
+                return copy_folder(direction, &source, &remote, options).await;
+            }
             let mut meter = Meter::new();
             let result = sftp
                 .upload(&source, &remote, &options.into(), |p| meter.show(p))
@@ -172,6 +183,60 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             report(result)
         }
     }
+}
+
+async fn copy_folder(
+    direction: Direction,
+    source: &Path,
+    target: &Path,
+    options: CopyOptions,
+) -> anyhow::Result<()> {
+    let queue = Queue::new(&tokio::runtime::Handle::current());
+    let id = queue.add(direction, source.into(), target.into(), options.into());
+    let mut meter = Meter::new();
+    let show_progress = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(status) = queue.status(id) {
+                meter.show_job(&status);
+            }
+        }
+    };
+    let status = tokio::select! {
+        status = queue.wait(id) => status.expect("the job is not removed"),
+        () = show_progress => unreachable!("runs until the job ends"),
+    };
+    meter.clear();
+
+    let failures = queue.failures(id);
+    for failure in &failures {
+        let source = std::error::Error::source(&*failure.error);
+        let reason = source.map_or(String::new(), |reason| format!(": {reason}"));
+        let text = format!("Not copied: {}{reason}", failure.error);
+        eprintln!("{}", printable(OsStr::new(&text)));
+    }
+    let target = printable(target.as_os_str());
+    eprintln!(
+        "Copied {} files to {target}, skipped {}, failed {}",
+        status.files_done,
+        status.files_skipped,
+        failures.len()
+    );
+    if status.warnings > 0 {
+        let count = status.warnings;
+        eprintln!("Warning: {count} files could not keep their owner, permissions or time");
+    }
+    if let JobState::Interrupted(error) = &status.state {
+        anyhow::bail!("{error}; to continue, run this again with --if-exists skip");
+    }
+    if failures
+        .iter()
+        .any(|f| matches!(*f.error, Error::AlreadyExists { .. }))
+    {
+        anyhow::bail!("some files already exist; choose what to do with --if-exists");
+    }
+    anyhow::ensure!(failures.is_empty(), "some files were not copied");
+    Ok(())
 }
 
 /// `new/` names a folder even if it does not exist.
@@ -247,6 +312,21 @@ impl Meter {
         let percent = (done * 100).checked_div(total).unwrap_or(100);
         let (done, total, speed) = (size(done), size(total), size(speed as u64));
         eprint!("\r\x1b[K{percent:>3}%  {done} of {total}  {speed}/s");
+    }
+
+    fn show_job(&mut self, job: &JobStatus) {
+        if !self.enabled {
+            return;
+        }
+        let now = Instant::now();
+        self.last = Some(now);
+        let (start, _) = *self.start.get_or_insert((now, 0));
+        let speed = job.bytes_transferred as f64 / (now - start).as_secs_f64().max(0.001);
+        let (files, total) = (job.files_done + job.files_skipped, job.files_total);
+        let more = if job.is_scanning { "+" } else { "" };
+        let (bytes, all) = (size(job.bytes_done), size(job.bytes_total));
+        let speed = size(speed as u64);
+        eprint!("\r\x1b[K{files} of {total}{more} files  {bytes} of {all}{more}  {speed}/s");
     }
 
     fn clear(&self) {

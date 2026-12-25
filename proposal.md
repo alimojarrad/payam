@@ -82,7 +82,7 @@ transfer.
 | Language | Rust | Speed, memory safety, good async support |
 | Connection | System OpenSSH (`ssh`) | Existing config, agents, hardware keys and jump hosts keep working; we write no cryptography |
 | File protocol | SFTP | Supports listing, resuming and renaming |
-| SFTP library | `openssh-sftp-client`, to be confirmed in phase 3 | Works over an existing `ssh` process |
+| SFTP library | `openssh-sftp-client`, confirmed by [benchmarks](BENCHMARKS.md) | Works over an existing `ssh` process |
 | GUI | GTK4 + libadwaita | Native on GNOME, large lists, drag and drop |
 | Terminal | VTE | Mature GTK terminal widget |
 | License | GPL-3.0-or-later | Improvements stay open |
@@ -101,7 +101,8 @@ crates/
 One OpenSSH master connection is opened per host. File panes, transfers and
 terminals run as sessions over it, so the user authenticates once. Servers limit
 sessions per connection (`MaxSessions`, 10 by default in OpenSSH), so the app
-must cap its use and open another connection when needed.
+must cap its use. The queue takes up to 4, and works with fewer if the server
+refuses.
 
 ### Safe uploads
 
@@ -116,6 +117,9 @@ Cases that need care:
 - If the destination is a symbolic link, we update its target and keep the link.
 - Replacing a file can change its owner. We warn when it cannot be kept.
 - If the folder does not allow new files, we ask before writing in place.
+- If the server loses power right after a copy, a file that was not yet saved to
+  its disk can end up empty. We make sure of that (`fsync`) when replacing a file,
+  but not for new files, where it would make many small files far slower.
 
 ### Resume
 

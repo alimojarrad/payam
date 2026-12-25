@@ -3,8 +3,8 @@
 A file transfer app for Linux, built on SSH, with a terminal attached.
 
 **Early development.** So far there is a window with two panes, each showing
-folders on this computer or a server, that copies single files between them. A
-command-line tool does the same for testing. See the [proposal](proposal.md) for
+folders on this computer or a server, that copies files and whole folders between
+them. A command-line tool does the same for testing. See the [proposal](proposal.md) for
 the plan and [PHASES.md](PHASES.md) for progress.
 
 ## Try it
@@ -18,7 +18,7 @@ on Debian and Ubuntu.
 cargo run -p payam-gui
 ```
 
-Select a file and press Ctrl+Enter to copy it to the other pane.
+Select a file or folder and press Ctrl+Enter to copy it to the other pane.
 Right-click it to rename it, delete it or change its permissions.
 
 The command-line tool works without a window:
@@ -27,11 +27,13 @@ The command-line tool works without a window:
 cargo run -p payam-cli -- ls myserver:/var/log
 cargo run -p payam-cli -- get myserver:/var/log/syslog
 cargo run -p payam-cli -- put notes.txt myserver:Documents/
+cargo run --release -p payam-cli -- put photos myserver:Pictures/
 ```
 
 `myserver` can be any host from your `~/.ssh/config`, or `user@host`.
 
-If a copy is interrupted, copy the file again to resume it. Until it is
+If a copy is interrupted, copy the file again to resume it. For a
+folder, add `--if-exists skip` to leave out what is already there. Until it is
 complete, the data is in a hidden file named `.payam-….part` next to the
 destination. If you don't resume, or the source changes, you can delete it.
 
@@ -43,6 +45,8 @@ need `sshd` and `ssh-keygen`. They do not touch your SSH configuration.
 ```
 cargo test --workspace
 ```
+
+To compare the speed with `sftp` and `rsync`, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ## License
 
