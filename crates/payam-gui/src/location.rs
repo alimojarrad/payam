@@ -15,10 +15,12 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use crate::prompts;
+use crate::settings::Settings;
 
 /// What all panes share.
 pub struct Context {
     pub runtime: Handle,
+    pub settings: Settings,
     ssh_config: Option<PathBuf>,
     /// Open logins by host, so that a second pane need not log in again.
     logins: RefCell<HashMap<String, Weak<Login>>>,
@@ -28,6 +30,7 @@ impl Context {
     pub fn new(runtime: Handle, ssh_config: Option<PathBuf>) -> Self {
         Self {
             runtime,
+            settings: Settings::load(),
             ssh_config,
             logins: RefCell::default(),
         }
@@ -63,6 +66,7 @@ impl Context {
                 helper: std::env::current_exe().map_err(Error::SshNotRunnable)?,
                 prompts: sender,
             }),
+            timeout: Some(self.settings.timeout()),
         };
         let prompts = prompts::show_all(parent.clone(), host.to_owned(), receiver);
         let shared = self.login(host);

@@ -143,6 +143,7 @@ impl TestServer {
         ConnectOptions {
             config_file: Some(self.dir.path().join("ssh_config")),
             prompt_handler: None,
+            timeout: None,
         }
     }
 

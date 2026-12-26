@@ -19,6 +19,10 @@ cargo run -p payam-gui
 ```
 
 The hosts from your `~/.ssh/config` are listed; type to search them.
+If a server does not answer within 10 seconds, Payam gives up. You can change the
+timeout below the host name, or set `ConnectTimeout` for a host in the SSH
+configuration, which comes first. Hosts behind a jump host or proxy have no limit
+unless you set one there.
 
 Drag a file or folder to the other pane to copy it, or select it and press
 Ctrl+Enter. You can also drop files from your file manager.

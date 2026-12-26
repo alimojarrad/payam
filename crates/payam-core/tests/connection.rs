@@ -1,7 +1,10 @@
 mod common;
 
+use std::net::TcpListener;
+use std::time::{Duration, Instant};
+
 use common::TestServer;
-use payam_core::{Connection, Error};
+use payam_core::{ConnectOptions, Connection, Error};
 
 async fn connect_error(server: &TestServer, host: &str) -> String {
     match Connection::open(host, server.options()).await {
@@ -51,6 +54,49 @@ async fn unknown_host_key_is_refused() {
     let reason = connect_error(&server, "unknown-host").await;
     assert!(reason.contains("Host key verification failed"), "{reason}");
     assert_eq!(server.logins(), 0);
+}
+
+/// How long it takes to give up on a server that never says anything.
+async fn time_to_give_up(extra: &str, timeout: Option<Duration>) -> Duration {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("ssh_config");
+    let text = format!("Host silent\nHostName 127.0.0.1\nPort {port}\nBatchMode yes\n{extra}\n");
+    std::fs::write(&config, text).unwrap();
+    let options = ConnectOptions {
+        config_file: Some(config),
+        prompt_handler: None,
+        timeout,
+    };
+
+    let start = Instant::now();
+    let login = Connection::open("silent", options);
+    match tokio::time::timeout(Duration::from_secs(30), login).await {
+        Ok(Err(Error::Connect { reason, .. })) => {
+            assert!(reason.contains("timed out"), "{reason}");
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+    start.elapsed()
+}
+
+#[tokio::test]
+async fn silent_server_times_out() {
+    let time = time_to_give_up("", None).await;
+    assert!(time >= Duration::from_secs(9), "{time:?}");
+}
+
+#[tokio::test]
+async fn chosen_timeout_is_used() {
+    let time = time_to_give_up("", Some(Duration::from_secs(1))).await;
+    assert!(time < Duration::from_secs(8), "{time:?}");
+}
+
+#[tokio::test]
+async fn configured_timeout_is_kept() {
+    let time = time_to_give_up("ConnectTimeout 1", Some(Duration::from_secs(20))).await;
+    assert!(time < Duration::from_secs(8), "{time:?}");
 }
 
 #[tokio::test]

@@ -79,7 +79,8 @@ impl Pane {
     /// `copy_icon` points to the other pane.
     pub fn new(context: Rc<Context>, copy_icon: &str) -> Rc<Self> {
         let hosts = Hosts::new();
-        let (choose_page, host, connect, this_computer, failure) = choose_page(&hosts.widget);
+        let (choose_page, host, connect, this_computer, failure) =
+            choose_page(&hosts.widget, &context.settings.timeout);
         let (connecting_page, cancel) = connecting_page();
 
         let name = gtk::Label::builder()
@@ -658,6 +659,7 @@ fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
 
 fn choose_page(
     hosts: &adw::PreferencesGroup,
+    timeout: &gtk::Adjustment,
 ) -> (
     gtk::Widget,
     adw::EntryRow,
@@ -671,6 +673,12 @@ fn choose_page(
         .build();
     let group = adw::PreferencesGroup::new();
     group.add(&host);
+    let timeout = adw::SpinRow::builder()
+        .title("Timeout in Seconds")
+        .subtitle("Unless set in your SSH configuration")
+        .adjustment(timeout)
+        .build();
+    group.add(&timeout);
     let connect = gtk::Button::builder()
         .label("Connect")
         .sensitive(false)

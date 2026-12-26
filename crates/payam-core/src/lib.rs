@@ -17,7 +17,7 @@ mod shell;
 mod striped;
 mod transfer;
 
-pub use connection::{ConnectOptions, Connection};
+pub use connection::{ConnectOptions, Connection, DEFAULT_CONNECT_TIMEOUT};
 pub use error::Error;
 pub use hosts::configured_hosts;
 pub use listing::{Entry, FileKind, SftpSession};

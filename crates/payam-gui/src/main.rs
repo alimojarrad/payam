@@ -1,6 +1,7 @@
 mod location;
 mod pane;
 mod prompts;
+mod settings;
 mod terminals;
 mod transfers;
 mod window;

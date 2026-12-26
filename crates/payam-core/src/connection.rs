@@ -3,6 +3,7 @@ use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use openssh_sftp_client::{Sftp, SftpOptions};
 use tempfile::TempDir;
@@ -15,12 +16,20 @@ use crate::{Error, PromptHandler, SftpSession};
 /// If Payam is killed, the login closes by itself after this many idle seconds.
 const ORPHAN_TIMEOUT_SECS: u32 = 15;
 
+/// See [`ConnectOptions::timeout`].
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone, Default)]
 pub struct ConnectOptions {
     /// Use this SSH configuration file instead of the default ones.
     pub config_file: Option<PathBuf>,
     /// Who answers questions; without one, `ssh` asks on the terminal.
     pub prompt_handler: Option<PromptHandler>,
+    /// How long a server may take to answer, in whole seconds; without one,
+    /// [`DEFAULT_CONNECT_TIMEOUT`]. A `ConnectTimeout` in the SSH configuration
+    /// comes first, and there is no limit through a proxy. The time to answer
+    /// questions, such as for a password, is extra.
+    pub timeout: Option<Duration>,
 }
 
 /// A login to one host. Every session opened from it shares that login.
@@ -36,8 +45,8 @@ pub struct Connection {
 impl Connection {
     /// Logs in to `host`, which can be anything `ssh` accepts as a destination.
     ///
-    /// Passwords and new host keys are asked for as set in the options. To
-    /// cancel, drop the future.
+    /// Passwords and new host keys are asked for as set in the options. Fails if
+    /// the server does not answer in time. To cancel, drop the future.
     pub async fn open(host: &str, options: ConnectOptions) -> Result<Self, Error> {
         let connection = Self {
             host: host.to_owned(),
@@ -59,7 +68,14 @@ impl Connection {
             .args(["-M", "-N", "-f", "-E"])
             .arg(&log)
             .arg("-o")
-            .arg(format!("ControlPersist={ORPHAN_TIMEOUT_SECS}"))
+            .arg(format!("ControlPersist={ORPHAN_TIMEOUT_SECS}"));
+        if connection.needs_timeout().await? {
+            let timeout = connection.options.timeout;
+            // To ssh, zero means no limit.
+            let seconds = timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT).as_secs().max(1);
+            login.arg("-o").arg(format!("ConnectTimeout={seconds}"));
+        }
+        login
             .arg("--")
             .arg(host)
             .stdin(Stdio::null())
@@ -86,6 +102,19 @@ impl Connection {
                 reason: read_log(&log).unwrap_or_else(|| "ssh gave no reason".to_owned()),
             })
         }
+    }
+
+    /// Whether to set our own timeout, which would replace a configured one.
+    async fn needs_timeout(&self) -> Result<bool, Error> {
+        // Only prints the settings for this host, without connecting.
+        let output = Command::from(self.ssh())
+            .args(["-G", "--", &self.host])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(Error::SshNotRunnable)?;
+        Ok(lacks_timeout(&String::from_utf8_lossy(&output.stdout)))
     }
 
     /// Opens an SFTP session without logging in again.
@@ -207,6 +236,17 @@ fn only_shared(ssh: &mut std::process::Command) {
     ssh.args(["-o", "ControlMaster=no", "-o", "BatchMode=yes"]);
 }
 
+/// Whether the settings printed by `ssh -G` need a timeout from us.
+///
+/// Through a proxy they don't: there `ssh` also counts the time the user takes
+/// to log in to the jump host.
+fn lacks_timeout(settings: &str) -> bool {
+    let has_proxy = settings
+        .lines()
+        .any(|line| line.starts_with("proxyjump ") || line.starts_with("proxycommand "));
+    !has_proxy && settings.lines().any(|line| line == "connecttimeout none")
+}
+
 /// Creates a folder only this user can open. Its path must be short, because
 /// Unix socket paths are limited to about 100 bytes.
 fn control_dir() -> std::io::Result<TempDir> {
@@ -225,4 +265,19 @@ fn read_log(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let text = String::from_utf8_lossy(bytes.trim_ascii()).into_owned();
     (!text.is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lacks_timeout;
+
+    #[test]
+    fn timeout_is_only_added_where_it_is_safe() {
+        assert!(lacks_timeout("port 22\nconnecttimeout none\n"));
+        assert!(!lacks_timeout("port 22\nconnecttimeout 40\n"));
+        assert!(!lacks_timeout("connecttimeout none\nproxyjump gate\n"));
+        assert!(!lacks_timeout(
+            "connecttimeout none\nproxycommand nc %h %p\n"
+        ));
+    }
 }
