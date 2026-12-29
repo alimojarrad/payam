@@ -1,3 +1,5 @@
+mod folders;
+mod keyring;
 mod location;
 mod pane;
 mod prompts;

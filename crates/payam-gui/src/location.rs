@@ -8,12 +8,14 @@ use std::sync::{Arc, Weak};
 
 use gtk::prelude::*;
 use payam_core::{
-    ConnectOptions, Connection, Direction, Entry, Error, PromptHandler, SftpSession,
-    configured_hosts, local,
+    ConnectOptions, Connection, Direction, Entry, Error, HostSettings, Password, PromptHandler,
+    SftpSession, configured_hosts, local, read_host, remove_host, save_host,
 };
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
+use crate::folders::Folders;
+use crate::keyring;
 use crate::prompts;
 use crate::settings::Settings;
 
@@ -21,6 +23,7 @@ use crate::settings::Settings;
 pub struct Context {
     pub runtime: Handle,
     pub settings: Settings,
+    pub folders: Folders,
     ssh_config: Option<PathBuf>,
     /// Open logins by host, so that a second pane need not log in again.
     logins: RefCell<HashMap<String, Weak<Login>>>,
@@ -31,6 +34,7 @@ impl Context {
         Self {
             runtime,
             settings: Settings::load(),
+            folders: Folders::new(),
             ssh_config,
             logins: RefCell::default(),
         }
@@ -40,6 +44,45 @@ impl Context {
     pub async fn hosts(&self) -> Vec<String> {
         self.in_background(configured_hosts(self.ssh_config.clone()))
             .await
+    }
+
+    /// The settings of a host, and the file they are in.
+    pub async fn read_host(&self, name: String) -> Result<(HostSettings, PathBuf), Error> {
+        self.in_background(read_host(self.ssh_config.clone(), name))
+            .await
+    }
+
+    /// Changes the host called `old`, or adds one.
+    pub async fn save_host(&self, old: Option<String>, new: HostSettings) -> Result<(), Error> {
+        self.in_background(save_host(self.ssh_config.clone(), old, new))
+            .await
+    }
+
+    pub async fn remove_host(&self, name: String) -> Result<(), Error> {
+        self.in_background(remove_host(self.ssh_config.clone(), name))
+            .await
+    }
+
+    /// The saved password of a host. Empty if there is none.
+    pub async fn password(&self, host: String) -> oo7::Result<Password> {
+        self.in_background(async move { Ok(keyring::load(&host).await?.unwrap_or_default()) })
+            .await
+    }
+
+    /// Saves the password of a host, or removes it if it is empty.
+    pub async fn save_password(&self, host: String, password: Password) -> oo7::Result<()> {
+        self.in_background(async move { keyring::save(&host, &password).await })
+            .await
+    }
+
+    /// Whether anything still uses a login to this host, as any user.
+    pub fn is_in_use(&self, name: &str) -> bool {
+        self.logins.borrow().iter().any(|(host, login)| {
+            let host = host
+                .rsplit_once('@')
+                .map_or(host.as_str(), |(_, host)| host);
+            host == name && login.strong_count() > 0
+        })
     }
 
     fn login(&self, host: &str) -> Option<Arc<Login>> {
@@ -60,24 +103,30 @@ impl Context {
         parent: &impl IsA<gtk::Widget>,
     ) -> Result<(Arc<Remote>, PathBuf), Error> {
         let (sender, receiver) = mpsc::unbounded_channel();
-        let options = ConnectOptions {
+        let mut options = ConnectOptions {
             config_file: self.ssh_config.clone(),
             prompt_handler: Some(PromptHandler {
                 helper: std::env::current_exe().map_err(Error::SshNotRunnable)?,
                 prompts: sender,
             }),
             timeout: Some(self.settings.timeout()),
+            password: None,
         };
         let prompts = prompts::show_all(parent.clone(), host.to_owned(), receiver);
         let shared = self.login(host);
         let host = host.to_owned();
         let login = self.in_background(async move {
             if let Some(login) = shared {
-                // If that login no longer works, start a new one.
-                if let Ok(opened) = Location::remote(login).await {
-                    return Ok(opened);
+                // If that login no longer works, start a new one. Without the
+                // check, ssh could log in again for each session.
+                if login.connection.is_open().await {
+                    if let Ok(opened) = Location::remote(login).await {
+                        return Ok(opened);
+                    }
                 }
             }
+            // Without a keyring, the question is asked as usual.
+            options.password = keyring::load(&host).await.ok().flatten();
             Location::remote(Login::open(&host, options).await?).await
         });
         tokio::pin!(login);

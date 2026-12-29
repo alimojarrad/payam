@@ -12,6 +12,10 @@ pub enum Error {
     #[error("the login was cancelled")]
     Cancelled,
 
+    /// The SSH configuration was not changed, because of `reason`.
+    #[error("{reason}")]
+    HostSettings { reason: String },
+
     /// `reason` is what ssh itself reported.
     #[error("could not connect to {host}: {reason}")]
     Connect { host: String, reason: String },
@@ -76,6 +80,17 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether the connection to the server was lost during the operation.
+    pub fn is_connection_lost(&self) -> bool {
+        match self {
+            Self::List { source, .. }
+            | Self::Read { source, .. }
+            | Self::Write { source, .. }
+            | Self::Change { source, .. } => source.kind() == std::io::ErrorKind::ConnectionAborted,
+            _ => false,
+        }
+    }
+
     /// Whether every other file would fail too, because the connection is lost
     /// or this computer's disk is full.
     pub fn affects_everything(&self) -> bool {

@@ -2,6 +2,7 @@
 
 mod changes;
 mod drag;
+mod edit_host;
 mod hosts;
 mod search;
 
@@ -67,6 +68,8 @@ pub struct Pane {
     /// The login or listing under way. A new one replaces it.
     task: RefCell<Option<glib::JoinHandle<()>>>,
     loading: Cell<bool>,
+    /// Offers to connect again, while the connection is lost.
+    lost: RefCell<Option<adw::Toast>>,
     /// Whether files are being renamed, deleted and so on.
     changing: Cell<bool>,
     other: RefCell<Weak<Pane>>,
@@ -171,6 +174,7 @@ impl Pane {
             show_hidden: Cell::new(false),
             task: RefCell::default(),
             loading: Cell::new(false),
+            lost: RefCell::default(),
             changing: Cell::new(false),
             other: RefCell::default(),
             dragging: Cell::new(false),
@@ -360,7 +364,11 @@ impl Pane {
         let this = self.clone();
         self.start(async move {
             match this.context.connect(&host, &this.widget).await {
-                Ok((remote, home)) => this.show_location(Location::Remote(remote), home),
+                Ok((remote, home)) => {
+                    let location = Location::Remote(remote);
+                    let folder = this.last_folder(&host, &location).await;
+                    this.show_location(location, folder.unwrap_or(home));
+                }
                 Err(error) => {
                     this.leave();
                     if !matches!(error, Error::Cancelled) {
@@ -370,6 +378,15 @@ impl Pane {
                 }
             }
         });
+    }
+
+    /// The folder that was last open on a host, if it is still there.
+    async fn last_folder(&self, host: &str, location: &Location) -> Option<PathBuf> {
+        let folder = self.context.folders.last(host)?;
+        let (location, path) = (location.clone(), folder.clone());
+        let check = async move { location.is_folder(&path).await };
+        let exists = self.context.in_background(check).await;
+        exists.unwrap_or(false).then_some(folder)
     }
 
     /// Leaves the location, or stops connecting, to choose another one.
@@ -385,6 +402,7 @@ impl Pane {
             task.abort();
         }
         self.set_loading(false);
+        self.hide_lost();
         self.location.take();
         self.entries.take();
         self.search.close();
@@ -438,6 +456,7 @@ impl Pane {
         self.set_loading(true);
         let this = self.clone();
         self.start(async move {
+            let (wanted, wanted_file) = (folder.clone(), select.clone());
             let listing = this.context.in_background(async move {
                 let folder = location.full_path(&folder).await?;
                 let mut entries = location.list(&folder).await?;
@@ -448,10 +467,16 @@ impl Pane {
                     (entry, name)
                 };
                 let entries: Vec<_> = entries.into_iter().map(with_name).collect();
-                Ok((folder, entries))
+                Ok::<_, Error>((folder, entries))
             });
             match listing.await {
-                Ok((folder, entries)) => this.show_folder(folder, entries, select.as_deref()),
+                Ok((folder, entries)) => {
+                    this.hide_lost();
+                    this.show_folder(folder, entries, select.as_deref());
+                }
+                Err(error) if error.is_connection_lost() => {
+                    this.report_lost(&describe(&error), wanted, wanted_file);
+                }
                 Err(error) => this.report(&error),
             }
             this.set_loading(false);
@@ -470,6 +495,10 @@ impl Pane {
             remember_folder(&mut left, &old_folder, &self.folder.borrow());
             drop(left);
             self.search.close();
+            if let Some(Location::Remote(remote)) = &*self.location.borrow() {
+                let folders = &self.context.folders;
+                folders.remember(remote.login.host(), &self.folder.borrow());
+            }
         }
         // If the selected file is gone, its neighbour takes its place.
         let fallback = match old_folder == *self.folder.borrow() {
@@ -543,6 +572,61 @@ impl Pane {
         self.tell(&describe(error));
     }
 
+    /// Offers to connect again and go on to `folder`.
+    fn report_lost(self: &Rc<Self>, message: &str, folder: PathBuf, select: Option<OsString>) {
+        self.path.set_text(&self.folder.borrow().to_string_lossy());
+        let toast = adw::Toast::builder()
+            .title(message)
+            .use_markup(false)
+            .button_label("Reconnect")
+            .timeout(0)
+            .build();
+        let weak = Rc::downgrade(self);
+        toast.connect_button_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.reconnect(folder.clone(), select.clone());
+            }
+        });
+        self.hide_lost();
+        self.lost.replace(Some(toast.clone()));
+        self.widget.add_toast(toast);
+    }
+
+    fn hide_lost(&self) {
+        // Not borrowed any more when the toast reacts.
+        let toast = self.lost.take();
+        if let Some(toast) = toast {
+            toast.dismiss();
+        }
+    }
+
+    /// Logs in again if needed, and goes on where the connection was lost.
+    fn reconnect(self: &Rc<Self>, folder: PathBuf, select: Option<OsString>) {
+        let host = match &*self.location.borrow() {
+            Some(Location::Remote(remote)) => remote.login.host().to_owned(),
+            _ => return,
+        };
+        self.set_loading(true);
+        let this = self.clone();
+        self.start(async move {
+            let opened = this.context.connect(&host, &this.widget).await;
+            this.set_loading(false);
+            match opened {
+                Ok((remote, _)) => {
+                    this.renew(&Location::Remote(remote));
+                    this.go_to(folder, select);
+                }
+                Err(error) => {
+                    let message = match error {
+                        Error::Cancelled => "Not connected".to_owned(),
+                        error => describe(&error),
+                    };
+                    this.report_lost(&message, folder, select);
+                }
+            }
+        });
+    }
+
     pub fn tell(&self, message: &str) {
         let toast = adw::Toast::builder()
             .title(message)
@@ -587,6 +671,11 @@ impl Pane {
             match result {
                 Ok(true) => this.go_to(path, None),
                 Ok(false) => {}
+                Err(error) if error.is_connection_lost() => {
+                    let folder = this.folder.borrow().clone();
+                    let link = path.file_name().map(ToOwned::to_owned);
+                    this.report_lost(&describe(&error), folder, link);
+                }
                 Err(error) => this.report(&error),
             }
         });

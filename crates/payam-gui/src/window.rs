@@ -62,7 +62,7 @@ impl Window {
             .build();
         let content = adw::ToolbarView::new();
         content.add_top_bar(&header);
-        let terminals = Terminals::new();
+        let terminals = Terminals::new(context.clone());
         let rows = gtk::Paned::builder()
             .orientation(gtk::Orientation::Vertical)
             .start_child(&split)

@@ -42,6 +42,41 @@ async fn dropping_the_connection_ends_the_login() {
 }
 
 #[tokio::test]
+async fn a_lost_connection_is_noticed() {
+    let server = TestServer::start();
+    let folder = server.folder();
+    let (connection, sftp) = server.session().await;
+    assert!(connection.is_open().await);
+
+    server.cut_connections();
+    let error = sftp.list(&folder).await.unwrap_err();
+    assert!(error.is_connection_lost(), "{error:?}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while connection.is_open().await {
+        assert!(Instant::now() < deadline, "the login still looks open");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (_connection, sftp) = server.session().await;
+    let error = sftp.list(&folder.join("missing")).await.unwrap_err();
+    assert!(!error.is_connection_lost(), "{error:?}");
+}
+
+/// As when the network is gone: nothing is closed, but nothing answers.
+#[tokio::test]
+#[ignore = "takes about a minute"]
+async fn a_server_that_falls_silent_is_noticed() {
+    let server = TestServer::start();
+    let folder = server.folder();
+    let (_connection, sftp) = server.session().await;
+    server.signal_connections("-STOP");
+    let listing = tokio::time::timeout(Duration::from_secs(75), sftp.list(&folder)).await;
+    server.signal_connections("-KILL");
+    let error = listing.expect("ssh gives up").unwrap_err();
+    assert!(error.is_connection_lost(), "{error:?}");
+}
+
+#[tokio::test]
 async fn rejected_key_is_explained() {
     let server = TestServer::start();
     let reason = connect_error(&server, "wrong-key").await;
@@ -68,6 +103,7 @@ async fn time_to_give_up(extra: &str, timeout: Option<Duration>) -> Duration {
         config_file: Some(config),
         prompt_handler: None,
         timeout,
+        password: None,
     };
 
     let start = Instant::now();

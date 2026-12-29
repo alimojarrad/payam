@@ -14,7 +14,7 @@ use crate::location::Location;
 use crate::prompts::choose;
 
 const CANCEL: &str = "cancel";
-const ACCEPT: &str = "accept";
+pub(super) const ACCEPT: &str = "accept";
 
 pub fn menu() -> gio::Menu {
     let menu = gio::Menu::new();
@@ -68,6 +68,25 @@ impl Pane {
         });
         add("delete", |this| {
             glib::spawn_future_local(async move { this.delete().await });
+        });
+
+        // Sent by the buttons of a host.
+        let add_for_host = |name, start: fn(Rc<Self>, String)| {
+            let action = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
+            let weak = Rc::downgrade(self);
+            action.connect_activate(move |_, host| {
+                let host = host.and_then(|host| host.get::<String>());
+                if let (Some(this), Some(host)) = (weak.upgrade(), host) {
+                    start(this, host);
+                }
+            });
+            actions.add_action(&action);
+        };
+        add_for_host("edit-host", |this, host| {
+            glib::spawn_future_local(this.change_host(host));
+        });
+        add_for_host("remove-host", |this, host| {
+            glib::spawn_future_local(this.remove_host(host));
         });
 
         // Sent by a row that was clicked with the right button.
@@ -266,7 +285,7 @@ impl Pane {
         }
     }
 
-    async fn confirm(&self, heading: &str, text: &str, accept: &str) -> bool {
+    pub(super) async fn confirm(&self, heading: &str, text: &str, accept: &str) -> bool {
         let dialog = question(heading, text, accept);
         dialog.set_response_appearance(ACCEPT, adw::ResponseAppearance::Destructive);
         dialog.set_default_response(Some(CANCEL));
@@ -296,7 +315,7 @@ impl Pane {
     }
 }
 
-fn question(heading: &str, text: &str, accept: &str) -> adw::AlertDialog {
+pub(super) fn question(heading: &str, text: &str, accept: &str) -> adw::AlertDialog {
     let dialog = adw::AlertDialog::new(Some(heading), Some(text));
     dialog.add_responses(&[(CANCEL, "Cancel"), (ACCEPT, accept)]);
     dialog.set_close_response(CANCEL);

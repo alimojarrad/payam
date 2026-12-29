@@ -3,9 +3,12 @@
 //! This only collects names to choose from. What a name means is still up to
 //! `ssh`, which reads the configuration itself.
 
+mod edit;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+pub use self::edit::{HostSettings, read_host, remove_host, save_host};
 use crate::place::blocking;
 
 /// As many levels of `Include` as `ssh` allows.
@@ -17,13 +20,43 @@ const MAX_DEPTH: usize = 16;
 /// Reads `config_file` if there is one, or else the files that `ssh` uses.
 pub async fn configured_hosts(config_file: Option<PathBuf>) -> Vec<String> {
     let work = move || {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let home = home.unwrap_or_default();
-        let user_dir = home.join(".ssh");
-        let mut reader = Reader {
-            home,
+        let mut hosts = Vec::new();
+        for (host, _) in Reader::read_all(config_file).found {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+        Ok(hosts)
+    };
+    blocking(work).await.unwrap_or_default()
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+fn user_dir() -> PathBuf {
+    home().join(".ssh")
+}
+
+struct Reader {
+    home: PathBuf,
+    /// Reading a file twice finds nothing new, and could go on for very long
+    /// if files include each other.
+    seen: HashSet<PathBuf>,
+    /// Every name in a `Host` line, with the file it is in.
+    found: Vec<(String, PathBuf)>,
+}
+
+impl Reader {
+    fn read_all(config_file: Option<PathBuf>) -> Self {
+        let user_dir = user_dir();
+        let mut reader = Self {
+            home: home(),
             seen: HashSet::new(),
-            hosts: Vec::new(),
+            found: Vec::new(),
         };
         match config_file {
             Some(file) => reader.read(&file, &user_dir, 0),
@@ -33,20 +66,9 @@ pub async fn configured_hosts(config_file: Option<PathBuf>) -> Vec<String> {
                 reader.read(&system_dir.join("ssh_config"), system_dir, 0);
             }
         }
-        Ok(reader.hosts)
-    };
-    blocking(work).await.unwrap_or_default()
-}
+        reader
+    }
 
-struct Reader {
-    home: PathBuf,
-    /// Reading a file twice finds nothing new, and could go on for very long
-    /// if files include each other.
-    seen: HashSet<PathBuf>,
-    hosts: Vec<String>,
-}
-
-impl Reader {
     /// Relative paths in the file start at `dir`.
     fn read(&mut self, file: &Path, dir: &Path, depth: usize) {
         // Reading a pipe, for example, could take forever.
@@ -61,8 +83,8 @@ impl Reader {
             let (keyword, values) = parse(line);
             if keyword.eq_ignore_ascii_case("host") {
                 for name in values {
-                    if is_name(&name) && !self.hosts.contains(&name) {
-                        self.hosts.push(name);
+                    if is_name(&name) {
+                        self.found.push((name, file.to_owned()));
                     }
                 }
             } else if keyword.eq_ignore_ascii_case("include") {

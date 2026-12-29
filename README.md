@@ -18,11 +18,19 @@ development files: `gtk4-devel libadwaita-devel vte291-gtk4-devel` on Fedora,
 cargo run -p payam-gui
 ```
 
-The hosts from your `~/.ssh/config` are listed; type to search them.
+The hosts from your `~/.ssh/config` are listed; type to search them. You can add,
+edit and remove hosts there, which changes that file for `ssh` too. Comments and
+options that Payam does not know are kept. A password you enter there is saved in
+your desktop's keyring, not in that file, and only Payam's window uses it.
 If a server does not answer within 10 seconds, Payam gives up. You can change the
 timeout below the host name, or set `ConnectTimeout` for a host in the SSH
 configuration, which comes first. Hosts behind a jump host or proxy have no limit
 unless you set one there.
+
+Payam opens the folder you last used on each host. If the connection is lost, a
+pane offers to reconnect and go on where you were, and a terminal starts again
+when you press Enter. A server that falls silent is noticed after about a minute,
+unless you set `ServerAliveInterval` in the SSH configuration.
 
 Drag a file or folder to the other pane to copy it, or select it and press
 Ctrl+Enter. You can also drop files from your file manager.

@@ -112,6 +112,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         config_file: cli.ssh_config,
         prompt_handler: None,
         timeout: None,
+        password: None,
     };
     match cli.command {
         Command::Ls { target, all } => {

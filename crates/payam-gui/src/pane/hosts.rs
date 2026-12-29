@@ -6,11 +6,12 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::glib;
 
-use super::Pane;
 use super::search::simplify;
+use super::{Pane, icon_button};
 
 pub struct Hosts {
     pub widget: adw::PreferencesGroup,
+    add: gtk::Button,
     list: gtk::ListBox,
     /// Shown now, each with its name to search in.
     rows: RefCell<Vec<(adw::ActionRow, String)>>,
@@ -25,17 +26,23 @@ impl Hosts {
             .build();
         let widget = adw::PreferencesGroup::builder()
             .title("From Your SSH Configuration")
-            .visible(false)
             .build();
+        let add = icon_button("list-add-symbolic", "Add a Host");
+        add.add_css_class("flat");
+        widget.set_header_suffix(Some(&add));
+        list.set_visible(false);
         widget.add(&list);
         Self {
             widget,
+            add,
             list,
             rows: RefCell::default(),
             names: RefCell::default(),
         }
     }
 
+    /// Buttons in the rows send the actions `pane.edit-host` and
+    /// `pane.remove-host`.
     fn show(&self, names: Vec<String>) {
         // Keeps the focus where it is if nothing changed.
         if *self.names.borrow() == names {
@@ -49,6 +56,17 @@ impl Hosts {
                 .build();
             // Not in the builder, which could set it before `use_markup`.
             row.set_title(name);
+            for (icon, tooltip, action) in [
+                ("document-edit-symbolic", "Edit", "pane.edit-host"),
+                ("user-trash-symbolic", "Remove", "pane.remove-host"),
+            ] {
+                let button = icon_button(icon, &format!("{tooltip} {name}"));
+                button.add_css_class("flat");
+                button.set_valign(gtk::Align::Center);
+                button.set_action_name(Some(action));
+                button.set_action_target_value(Some(&name.to_variant()));
+                row.add_suffix(&button);
+            }
             row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
             self.list.append(&row);
             (row, simplify(name))
@@ -66,7 +84,7 @@ impl Hosts {
             row.set_visible(matches);
             any |= matches;
         }
-        self.widget.set_visible(any);
+        self.list.set_visible(any);
     }
 }
 
@@ -77,6 +95,12 @@ impl Pane {
             if let (Some(this), Some(row)) = (weak.upgrade(), row.downcast_ref::<adw::ActionRow>())
             {
                 this.connect_to(&row.title());
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.hosts.add.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                glib::spawn_future_local(this.add_host());
             }
         });
         let weak = Rc::downgrade(self);
@@ -91,11 +115,15 @@ impl Pane {
             let weak = weak.clone();
             glib::spawn_future_local(async move {
                 let Some(this) = weak.upgrade() else { return };
-                let names = this.context.hosts().await;
-                this.hosts.show(names);
-                this.filter_hosts();
+                this.show_hosts().await;
             });
         });
+    }
+
+    pub(super) async fn show_hosts(&self) {
+        let names = self.context.hosts().await;
+        self.hosts.show(names);
+        self.filter_hosts();
     }
 
     pub(super) fn filter_hosts(&self) {

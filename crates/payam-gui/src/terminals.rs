@@ -12,7 +12,8 @@ use gtk::{gio, glib};
 
 use vte::prelude::*;
 
-use crate::location::Login;
+use crate::location::{Context, Login};
+use crate::pane::describe;
 
 const SCROLLBACK_LINES: i64 = 10_000;
 /// What `ssh` returns if it failed itself. Otherwise it returns what the last
@@ -28,6 +29,7 @@ struct Tab {
 }
 
 pub struct Terminals {
+    context: Rc<Context>,
     /// Hidden while there are no tabs.
     pub widget: gtk::Box,
     view: adw::TabView,
@@ -35,7 +37,7 @@ pub struct Terminals {
 }
 
 impl Terminals {
-    pub fn new() -> Rc<Self> {
+    pub fn new(context: Rc<Context>) -> Rc<Self> {
         let view = adw::TabView::builder().vexpand(true).build();
         // Programs in the terminal need the other ones.
         view.set_shortcuts(
@@ -50,6 +52,7 @@ impl Terminals {
         widget.append(&view);
 
         let this = Rc::new(Self {
+            context,
             widget,
             view,
             tabs: RefCell::default(),
@@ -82,7 +85,7 @@ impl Terminals {
     }
 
     /// Starts a shell on the server, over the open login.
-    pub fn open(&self, login: Arc<Login>) {
+    pub fn open(self: &Rc<Self>, login: Arc<Login>) {
         let terminal = vte::Terminal::builder()
             .scrollback_lines(SCROLLBACK_LINES as u32)
             .scroll_on_keystroke(true)
@@ -118,6 +121,7 @@ impl Terminals {
 
         let started = Instant::now();
         let (view, weak) = (self.view.downgrade(), page.downgrade());
+        let this = Rc::downgrade(self);
         terminal.connect_child_exited(move |terminal, status| {
             let (Some(view), Some(page)) = (view.upgrade(), weak.upgrade()) else {
                 return;
@@ -132,6 +136,9 @@ impl Terminals {
             } else {
                 // Leaves the reason on screen, which ssh wrote there.
                 show_end(terminal, &page, "The connection has ended.");
+                if let Some(this) = this.upgrade() {
+                    this.offer_to_reconnect(terminal, &page);
+                }
             }
         });
 
@@ -162,6 +169,71 @@ impl Terminals {
                 }
             },
         );
+    }
+}
+
+impl Terminals {
+    /// Starts a new shell when Enter is pressed in a terminal that has ended.
+    fn offer_to_reconnect(self: &Rc<Self>, terminal: &vte::Terminal, page: &adw::TabPage) {
+        terminal.feed(b"Press Enter to connect again.\r\n");
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (this, page) = (Rc::downgrade(self), page.downgrade());
+        keys.connect_key_pressed(move |keys, key, _, _| {
+            if !matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter) {
+                return glib::Propagation::Proceed;
+            }
+            let terminal = keys.widget().and_downcast::<vte::Terminal>();
+            if let (Some(this), Some(terminal), Some(page)) =
+                (this.upgrade(), terminal, page.upgrade())
+            {
+                // Pressing it again must not connect twice.
+                let keys = keys.clone();
+                glib::idle_add_local_once(move || {
+                    if keys.widget().is_some() {
+                        terminal.remove_controller(&keys);
+                        glib::spawn_future_local(this.reconnect(terminal, page));
+                    }
+                });
+            }
+            glib::Propagation::Stop
+        });
+        terminal.add_controller(keys);
+    }
+
+    /// Replaces a tab that has ended with one on a login that works.
+    async fn reconnect(self: Rc<Self>, terminal: vte::Terminal, page: adw::TabPage) {
+        let Some(host) = self.host_of(&page) else {
+            return;
+        };
+        terminal.feed(b"Connecting...\r\n");
+        let opened = self.context.connect(&host, &terminal).await;
+        // The tab may have been closed in the meantime.
+        if self.host_of(&page).is_none() {
+            return;
+        }
+        match opened {
+            Ok((remote, _)) => {
+                let position = self.view.page_position(&page);
+                self.open(remote.login.clone());
+                self.view.close_page(&page);
+                if let Some(new) = self.view.selected_page() {
+                    self.view.reorder_page(&new, position);
+                }
+            }
+            Err(error) => {
+                let reason = describe(&error).replace('\n', "\r\n");
+                terminal.feed(format!("{reason}\r\n").as_bytes());
+                self.offer_to_reconnect(&terminal, &page);
+            }
+        }
+    }
+
+    /// `None` if the tab was closed.
+    fn host_of(&self, page: &adw::TabPage) -> Option<String> {
+        let tabs = self.tabs.borrow();
+        let tab = tabs.iter().find(|tab| tab.page == *page)?;
+        Some(tab.login.host().to_owned())
     }
 }
 

@@ -68,7 +68,8 @@ impl TestServer {
         fs::write(
             dir.path().join("sshd_config"),
             format!(
-                "ListenAddress 127.0.0.1:{port}\n\
+                "{extra}\n\
+                 ListenAddress 127.0.0.1:{port}\n\
                  HostKey {root}/host_key\n\
                  AuthorizedKeysFile {root}/allowed\n\
                  PidFile none\n\
@@ -76,7 +77,7 @@ impl TestServer {
                  PasswordAuthentication no\n\
                  KbdInteractiveAuthentication no\n\
                  LogLevel VERBOSE\n\
-                 {extra}\n"
+"
             ),
         )
         .unwrap();
@@ -103,6 +104,11 @@ impl TestServer {
                  IdentityFile {root}/locked_key\n\
                  UserKnownHostsFile {root}/new_hosts\n\
                  StrictHostKeyChecking ask\n\
+                 BatchMode no\n\
+                 Host wants-password\n\
+                 User somebody\n\
+                 PubkeyAuthentication no\n\
+                 UserKnownHostsFile {root}/known_hosts\n\
                  BatchMode no\n\
                  Host *\n\
                  GlobalKnownHostsFile /dev/null\n\
@@ -144,6 +150,7 @@ impl TestServer {
             config_file: Some(self.dir.path().join("ssh_config")),
             prompt_handler: None,
             timeout: None,
+            password: None,
         }
     }
 
@@ -172,6 +179,12 @@ impl TestServer {
     /// accepting new ones.
     #[allow(dead_code)]
     pub fn cut_connections(&self) {
+        self.signal_connections("-KILL");
+    }
+
+    /// Sends a signal to the processes that serve the open connections.
+    #[allow(dead_code)]
+    pub fn signal_connections(&self, signal: &str) {
         let parents: Vec<(u32, u32)> = fs::read_dir("/proc")
             .unwrap()
             .filter_map(|entry| {
@@ -192,7 +205,7 @@ impl TestServer {
         }
         assert!(family.len() > 1, "there is no connection to cut");
         let ids = family[1..].iter().map(u32::to_string);
-        Command::new("kill").arg("-9").args(ids).status().unwrap();
+        Command::new("kill").arg(signal).args(ids).status().unwrap();
     }
 
     fn log(&self) -> String {

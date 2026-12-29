@@ -155,6 +155,7 @@ async fn payam(config: &Path, source: &Path, target: &Path, upload: bool) {
         config_file: Some(config.to_owned()),
         prompt_handler: None,
         timeout: None,
+        password: None,
     };
     let connection = Arc::new(Connection::open("good", options).await.unwrap());
     let direction = match upload {

@@ -9,12 +9,16 @@ use openssh_sftp_client::{Sftp, SftpOptions};
 use tempfile::TempDir;
 use tokio::process::Command;
 
-use crate::prompt::PromptServer;
+use crate::prompt::{Password, PromptServer, SavedPassword};
 use crate::shell::Shell;
 use crate::{Error, PromptHandler, SftpSession};
 
 /// If Payam is killed, the login closes by itself after this many idle seconds.
 const ORPHAN_TIMEOUT_SECS: u32 = 15;
+
+/// How often to ask a silent server for a sign of life. After three questions
+/// without an answer, `ssh` gives up; by default it would wait forever.
+const KEEP_ALIVE_SECS: u32 = 15;
 
 /// See [`ConnectOptions::timeout`].
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -30,6 +34,9 @@ pub struct ConnectOptions {
     /// comes first, and there is no limit through a proxy. The time to answer
     /// questions, such as for a password, is extra.
     pub timeout: Option<Duration>,
+    /// Tried once if the host asks for it, before the prompt handler. Not used
+    /// without one.
+    pub password: Option<Password>,
 }
 
 /// A login to one host. Every session opened from it shares that login.
@@ -55,9 +62,14 @@ impl Connection {
         };
         let log = connection.dir.path().join("login.log");
 
+        let settings = connection.settings().await?;
         let handler = connection.options.prompt_handler.as_ref();
         let prompts = handler
-            .map(|handler| PromptServer::start(handler, connection.dir.path()))
+            .map(|handler| {
+                let password = connection.options.password.clone();
+                let saved = password.and_then(|password| SavedPassword::new(password, &settings));
+                PromptServer::start(handler, connection.dir.path(), saved)
+            })
             .transpose()
             .map_err(Error::ControlDir)?;
 
@@ -69,11 +81,15 @@ impl Connection {
             .arg(&log)
             .arg("-o")
             .arg(format!("ControlPersist={ORPHAN_TIMEOUT_SECS}"));
-        if connection.needs_timeout().await? {
+        if lacks_timeout(&settings) {
             let timeout = connection.options.timeout;
             // To ssh, zero means no limit.
             let seconds = timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT).as_secs().max(1);
             login.arg("-o").arg(format!("ConnectTimeout={seconds}"));
+        }
+        if lacks_keep_alive(&settings) {
+            let option = format!("ServerAliveInterval={KEEP_ALIVE_SECS}");
+            login.arg("-o").arg(option);
         }
         login
             .arg("--")
@@ -104,9 +120,22 @@ impl Connection {
         }
     }
 
-    /// Whether to set our own timeout, which would replace a configured one.
-    async fn needs_timeout(&self) -> Result<bool, Error> {
-        // Only prints the settings for this host, without connecting.
+    /// Whether the login is still open. A network failure is only noticed after
+    /// a while, so this can be wrong for a moment.
+    pub async fn is_open(&self) -> bool {
+        let status = Command::from(self.ssh())
+            .args(["-O", "check", "--", &self.host])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await;
+        status.is_ok_and(|status| status.success())
+    }
+
+    /// The settings for this host, as printed by `ssh`. Does not connect.
+    async fn settings(&self) -> Result<String, Error> {
         let output = Command::from(self.ssh())
             .args(["-G", "--", &self.host])
             .stdin(Stdio::null())
@@ -114,7 +143,7 @@ impl Connection {
             .output()
             .await
             .map_err(Error::SshNotRunnable)?;
-        Ok(lacks_timeout(&String::from_utf8_lossy(&output.stdout)))
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     /// Opens an SFTP session without logging in again.
@@ -236,7 +265,8 @@ fn only_shared(ssh: &mut std::process::Command) {
     ssh.args(["-o", "ControlMaster=no", "-o", "BatchMode=yes"]);
 }
 
-/// Whether the settings printed by `ssh -G` need a timeout from us.
+/// Whether the settings printed by `ssh -G` need a timeout from us, which would
+/// replace a configured one.
 ///
 /// Through a proxy they don't: there `ssh` also counts the time the user takes
 /// to log in to the jump host.
@@ -245,6 +275,11 @@ fn lacks_timeout(settings: &str) -> bool {
         .lines()
         .any(|line| line.starts_with("proxyjump ") || line.starts_with("proxycommand "));
     !has_proxy && settings.lines().any(|line| line == "connecttimeout none")
+}
+
+/// Whether `ssh` would not notice that the server is gone.
+fn lacks_keep_alive(settings: &str) -> bool {
+    settings.lines().any(|line| line == "serveraliveinterval 0")
 }
 
 /// Creates a folder only this user can open. Its path must be short, because
@@ -269,7 +304,13 @@ fn read_log(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::lacks_timeout;
+    use super::{lacks_keep_alive, lacks_timeout};
+
+    #[test]
+    fn configured_keep_alive_is_kept() {
+        assert!(lacks_keep_alive("port 22\nserveraliveinterval 0\n"));
+        assert!(!lacks_keep_alive("port 22\nserveraliveinterval 60\n"));
+    }
 
     #[test]
     fn timeout_is_only_added_where_it_is_safe() {

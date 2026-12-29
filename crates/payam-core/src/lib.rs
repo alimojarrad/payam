@@ -19,8 +19,8 @@ mod transfer;
 
 pub use connection::{ConnectOptions, Connection, DEFAULT_CONNECT_TIMEOUT};
 pub use error::Error;
-pub use hosts::configured_hosts;
+pub use hosts::{HostSettings, configured_hosts, read_host, remove_host, save_host};
 pub use listing::{Entry, FileKind, SftpSession};
-pub use prompt::{Prompt, PromptHandler, PromptKind, run_prompt_helper};
+pub use prompt::{Password, Prompt, PromptHandler, PromptKind, run_prompt_helper};
 pub use queue::{Direction, Failure, JobId, JobState, JobStatus, Queue, SharedConnection};
 pub use transfer::{OnConflict, Outcome, Progress, TransferOptions, Warning};

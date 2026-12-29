@@ -12,7 +12,9 @@ publish.workspace = true
 adw = { version = "0.8", package = "libadwaita", features = ["v1_5"] }
 chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive"] }
+glib = { version = "0.21.5", features = ["v2_72"] }
 gtk = { version = "0.10.3", package = "gtk4", features = ["v4_14"] }
+oo7 = "0.5.0"
 payam-core = { path = "../payam-core" }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync"] }
 vte = { version = "0.9.0", package = "vte4", features = ["v0_76"] }

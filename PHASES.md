@@ -13,7 +13,7 @@ Scope and design are in [proposal.md](proposal.md).
 | 2. Safe file transfer | Upload, download and resume one file | Works on a real server; resume tested only locally |
 | 3. Folders, queue and speed | Many files, measured against `sftp` | Done; see [BENCHMARKS.md](BENCHMARKS.md) |
 | 4. File browser | First version of the GTK4 app | In progress |
-| 5. Terminal and hosts | Host list and terminal on the shared login | In progress |
+| 5. Terminal and hosts | Host list and terminal on the shared login | Built; reconnect and last folder still to try by hand |
 | 6. Version 1.0 | Remaining features, packaging, documentation | Not started |
 
 ## Phase 0: Foundation
@@ -32,7 +32,7 @@ Scope and design are in [proposal.md](proposal.md).
 - [x] List a folder with type, size, permissions and modification time
 - [x] Useful errors for failed logins, unknown hosts and missing folders
 - [x] Try new host key, passphrase and password logins by hand
-- [ ] Try a hardware key login by hand
+- [ ] Try a hardware key login by hand (skipped for now; does not hold up other phases)
 
 **Done when** `payam-cli ls host:/path` works against a real server.
 
@@ -80,9 +80,12 @@ Started before phase 3, to try the app and its login prompts early.
 ## Phase 5: Terminal and hosts
 
 - [x] Host list from `~/.ssh/config`, including `Include`, with search
+- [x] Add, edit and remove hosts in `~/.ssh/config`
+- [x] Passwords of hosts saved in the desktop's keyring
 - [x] Terminal tabs that reuse the file pane's login
-- [ ] Reconnect after a lost connection
-- [ ] Last folder remembered for each host
+- [x] Reconnect after a lost connection
+- [x] Last folder remembered for each host
+- [ ] Try reconnect and last folder by hand in the window
 
 **Done when** opening a host's files and terminal needs one login.
 
@@ -99,4 +102,4 @@ Started before phase 3, to try the app and its login prompts early.
 
 Ideas that are not part of version 1.0:
 
-- Saved passwords, editing `~/.ssh/config`, folder synchronisation
+- Folder synchronisation

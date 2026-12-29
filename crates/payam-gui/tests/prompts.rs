@@ -6,7 +6,7 @@ mod common;
 use std::time::Duration;
 
 use common::{PASSPHRASE, TestServer};
-use payam_core::{ConnectOptions, Connection, Error, Prompt, PromptHandler, PromptKind};
+use payam_core::{ConnectOptions, Connection, Error, Password, Prompt, PromptHandler, PromptKind};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 fn options(server: &TestServer) -> (ConnectOptions, UnboundedReceiver<Prompt>) {
@@ -70,4 +70,22 @@ async fn cancelling_the_login_closes_the_question() {
     };
     let closed = tokio::time::timeout(Duration::from_secs(5), prompt.closed()).await;
     closed.expect("the app is told to close its dialog");
+}
+
+#[tokio::test]
+async fn a_saved_password_is_tried_once() {
+    // A server that does not run as root can't accept passwords, only ask.
+    let server = TestServer::start_with("PasswordAuthentication yes");
+    for (password, was_tried) in [(None, false), (Some("saved"), true)] {
+        let (mut options, mut prompts) = options(&server);
+        options.password = password.map(|text| Password::new(text.to_owned()));
+        let login = Connection::open("wants-password", options);
+        let (result, prompt) = tokio::join!(login, async {
+            let prompt = prompts.recv().await.unwrap();
+            assert_eq!(prompt.text.trim_end(), "somebody@127.0.0.1's password:");
+            prompt.saved_was_wrong
+        });
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(prompt, was_tried);
+    }
 }

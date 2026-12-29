@@ -60,7 +60,9 @@ SSH.
 
 **SSH**
 - Terminal tabs that share the login used by the file panes
-- Host list read from `~/.ssh/config`, with search
+- Host list read from `~/.ssh/config`, with search; hosts can be added, edited
+  and removed there
+- Host passwords saved in the desktop's keyring, if the user enters them
 - Host key, password and passphrase prompts in the app
 
 ### Not included
@@ -68,8 +70,6 @@ SSH.
 - Windows and macOS
 - RDP, VNC, Telnet, serial, Kubernetes and Docker
 - FTP, S3 and WebDAV
-- Saved passwords
-- Editing `~/.ssh/config`
 - Folder synchronisation, cloud sync and plugins
 
 Some of these may come later. Keeping them out of v1 protects the focus on file

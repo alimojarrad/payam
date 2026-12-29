@@ -28,6 +28,9 @@ pub async fn show_all(
 
 async fn show(parent: &impl IsA<gtk::Widget>, host: &str, mut prompt: Prompt, repeated: bool) {
     let heading = match prompt.kind {
+        PromptKind::Secret if prompt.saved_was_wrong && !repeated => {
+            "The Saved Password Did Not Work".to_owned()
+        }
         PromptKind::Secret if repeated => "That Did Not Work, Try Again".to_owned(),
         PromptKind::Secret => format!("Log In to {host}"),
         PromptKind::HostKey => "Unknown Server".to_owned(),
