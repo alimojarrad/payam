@@ -1471,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "payam-cli"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1483,7 +1483,7 @@ dependencies = [
 
 [[package]]
 name = "payam-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "payam-gui"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
