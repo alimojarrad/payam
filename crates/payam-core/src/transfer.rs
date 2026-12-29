@@ -239,7 +239,11 @@ pub(crate) async fn copy_file<S: Place, D: Place>(
         }
         if control.may_be_done && looks_the_same(&info, &old) {
             // The partial file can be left if only its deletion was missing.
-            let _ = to.remove(&partial).await;
+            match to.remove(&partial).await {
+                // Lost the connection again, so it may still be there.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => return Err(writing(e)),
+                _ => {}
+            }
             return Ok(Outcome::Copied {
                 path: target,
                 resumed_from: info.size,
