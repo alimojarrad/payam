@@ -22,3 +22,29 @@ vte = { version = "0.9.0", package = "vte4", features = ["v0_76"] }
 [dev-dependencies]
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["macros", "time"] }
+
+# The packages are built by .github/workflows/packages.yml.
+[package.metadata.deb]
+name = "payam"
+maintainer = "alimojarrad <alimojarrad@users.noreply.github.com>"
+section = "net"
+depends = "$auto, openssh-client (>= 1:8.4)"
+assets = [
+    ["target/release/payam-gui", "usr/bin/payam", "755"],
+    ["../../data/io.github.alimojarrad.Payam.desktop", "usr/share/applications/", "644"],
+    ["../../data/io.github.alimojarrad.Payam.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["../../README.md", "usr/share/doc/payam/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "payam"
+assets = [
+    { source = "target/release/payam-gui", dest = "/usr/bin/payam", mode = "755" },
+    { source = "../../data/io.github.alimojarrad.Payam.desktop", dest = "/usr/share/applications/", mode = "644" },
+    { source = "../../data/io.github.alimojarrad.Payam.svg", dest = "/usr/share/icons/hicolor/scalable/apps/", mode = "644" },
+    { source = "../../README.md", dest = "/usr/share/doc/payam/", mode = "644", doc = true },
+    { source = "../../LICENSE", dest = "/usr/share/licenses/payam/", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+openssh-clients = ">= 8.4"

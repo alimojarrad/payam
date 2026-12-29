@@ -7,7 +7,18 @@ folders on this computer or a server, that copies files and whole folders betwee
 them. It also opens terminals on those servers. A command-line tool copies files
 too, for testing.
 
-## Try it
+## Install
+
+Each [release](https://github.com/alimojarrad/payam/releases) has a `.deb` for
+Ubuntu 24.04, Debian 13 or later, and an `.rpm` for Fedora 44 or later, both for
+x86-64. Download the file and install it with its path:
+
+```
+sudo apt install ./payam_*.deb
+sudo dnf install ./payam-*.rpm
+```
+
+## Build it
 
 You need Rust 1.85 or later and the OpenSSH client, version 8.4 or later. The
 app also needs GTK 4.14, libadwaita 1.5 and VTE 0.76 or later, with their
@@ -59,6 +70,12 @@ If a copy is interrupted, copy the file again to resume it. For a
 folder, add `--if-exists skip` to leave out what is already there. Until it is
 complete, the data is in a hidden file named `.payam-….part` next to the
 destination. If you don't resume, or the source changes, you can delete it.
+
+## Release
+
+Set `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and
+commit both. Then push a tag with the same version, such as `v0.1.0`. GitHub
+Actions builds the packages, tries to install them and publishes the release.
 
 ## Test
 

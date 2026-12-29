@@ -1,0 +1,102 @@
+name: Packages
+
+# Pushing a tag such as v0.1.0 publishes a release with the packages. A run
+# started by hand only builds them, for download from the page of the run.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "payam-gui").version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but the version in Cargo.toml is $version"
+            exit 1
+          fi
+
+  # Each package is built on the oldest system it supports, because it does not
+  # run on systems with older libraries than those it was built with.
+  deb:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y dpkg-dev libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev
+      - run: cargo install cargo-deb --version 3.8.0 --locked
+      - run: cargo build --release --locked -p payam-gui
+      # dpkg-dev finds the libraries that the package depends on.
+      - run: cargo deb -p payam-gui --no-build --output dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  rpm:
+    needs: version
+    runs-on: ubuntu-latest
+    container: fedora:44
+    steps:
+      - uses: actions/checkout@v4
+      - run: dnf install -y cargo gcc binutils rpm-build pkgconf-pkg-config gtk4-devel libadwaita-devel vte291-gtk4-devel
+      - run: cargo install cargo-generate-rpm --version 0.21.1 --locked --root /usr/local
+      - run: cargo build --release --locked -p payam-gui
+      - run: strip target/release/payam-gui
+      # find-requires comes from rpm-build. Without it, the package would also
+      # depend on indirect libraries, whose versions differ between Fedoras.
+      - run: mkdir dist && cargo generate-rpm -p crates/payam-gui --auto-req find-requires -o dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  # On clean systems, a dependency that the package does not list is noticed.
+  check:
+    needs: [deb, rpm]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { image: "ubuntu:24.04", format: deb, install: "apt-get update && apt-get install -y" }
+          - { image: "debian:13", format: deb, install: "apt-get update && apt-get install -y" }
+          - { image: "fedora:44", format: rpm, install: "dnf install -y" }
+          - { image: "fedora:45", format: rpm, install: "dnf install -y" }
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.format }}
+          path: dist
+      - run: ${{ matrix.install }} ./dist/*.${{ matrix.format }}
+      - run: payam --version
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
