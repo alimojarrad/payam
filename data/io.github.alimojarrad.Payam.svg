@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2fb5a5"/>
+      <stop offset="1" stop-color="#14707f"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="16" width="104" height="104" rx="24" fill="#0b4a57"/>
+  <rect x="12" y="10" width="104" height="104" rx="24" fill="url(#tile)"/>
+  <!-- A paper plane that, with the cursor, is also a prompt. -->
+  <path d="M30 32 88 60 44 60Z" fill="#ffffff"/>
+  <path d="M30 88 88 60 44 60Z" fill="#bfe6e1"/>
+  <rect x="70" y="84" width="30" height="9" rx="4.5" fill="#ffd166"/>
+</svg>

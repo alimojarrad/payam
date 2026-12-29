@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Payam
+GenericName=SSH File Transfer
+Comment=Transfer files over SSH
+Exec=payam
+Icon=io.github.alimojarrad.Payam
+Terminal=false
+Categories=Network;FileTransfer;GTK;
+Keywords=ssh;sftp;scp;server;remote;files;terminal;upload;download;
+StartupNotify=true

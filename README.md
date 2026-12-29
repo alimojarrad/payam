@@ -18,6 +18,9 @@ development files: `gtk4-devel libadwaita-devel vte291-gtk4-devel` on Fedora,
 cargo run -p payam-gui
 ```
 
+To install it for your user, with an entry in the app menu, run `./install.sh`.
+Run it again to update, or `./install.sh --remove` to remove it.
+
 The hosts from your `~/.ssh/config` are listed; type to search them. You can add,
 edit and remove hosts there, which changes that file for `ssh` too. Comments and
 options that Payam does not know are kept. A password you enter there is saved in

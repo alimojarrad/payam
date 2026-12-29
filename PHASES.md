@@ -73,7 +73,9 @@ Started before phase 3, to try the app and its login prompts early.
 - [x] Search the open folder by typing
 - [x] Parent folder and back again with the side buttons of the mouse
 - [ ] Folders with 50,000 entries stay smooth
-- [ ] Early Flatpak build to test access to keys and the agent
+- [ ] Early Flatpak build to test access to keys and the agent (skipped for
+      now; the GNOME runtime itself can reach both)
+- [x] Icon, app menu entry and a script that installs them for one user
 
 **Done when** it can replace `sftp` for daily use.
 
