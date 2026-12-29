@@ -18,3 +18,8 @@
   background-color: @popover_bg_color;
   color: @popover_fg_color;
 }
+
+/* Keeps the text away from the edges of the window. */
+vte-terminal {
+  padding: 8px 12px;
+}

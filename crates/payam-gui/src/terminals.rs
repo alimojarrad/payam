@@ -1,6 +1,6 @@
 //! Terminals on servers, as tabs below the panes.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::rc::Rc;
@@ -8,13 +8,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
-use gtk::{gio, glib};
+use gtk::{gdk, gio, glib};
 
 use vte::prelude::*;
 
 use crate::location::{Context, Login};
 use crate::pane::describe;
 
+/// Space between lines, as a factor of their height.
+const LINE_HEIGHT: f64 = 1.1;
 const SCROLLBACK_LINES: i64 = 10_000;
 /// What `ssh` returns if it failed itself. Otherwise it returns what the last
 /// command in the terminal did.
@@ -89,11 +91,13 @@ impl Terminals {
         let terminal = vte::Terminal::builder()
             .scrollback_lines(SCROLLBACK_LINES as u32)
             .scroll_on_keystroke(true)
+            .cell_height_scale(LINE_HEIGHT)
             .hexpand(true)
             .vexpand(true)
             .build();
         terminal.update_property(&[gtk::accessible::Property::Label("Terminal")]);
         add_clipboard(&terminal);
+        follow_color_scheme(&terminal);
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&terminal)
@@ -252,6 +256,61 @@ fn show_end(terminal: &vte::Terminal, page: &adw::TabPage, reason: &str) {
     page.set_icon(Some(&gio::ThemedIcon::new("network-offline-symbolic")));
 }
 
+/// The text, the background, and the 16 colors that programs choose from.
+struct Colors {
+    text: &'static str,
+    background: &'static str,
+    palette: [&'static str; 16],
+}
+
+/// Dark enough to read on white, also where programs ask for bright colors.
+const LIGHT: Colors = Colors {
+    text: "#2e2e33",
+    background: "#ffffff",
+    palette: [
+        "#241f31", "#c01c28", "#1b7f4f", "#8f5f00", "#1a5fb4", "#813d9c", "#0b7285", "#6f6e73",
+        "#5e5c64", "#d32f3a", "#1f8a58", "#a06a00", "#1c71d8", "#9141ac", "#0c7f96", "#3d3846",
+    ],
+};
+
+const DARK: Colors = Colors {
+    text: "#deddda",
+    background: "#1d1d20",
+    palette: [
+        "#3d3846", "#ed4a52", "#2ec27e", "#e5b80b", "#4a90e8", "#b765d3", "#2ab8d4", "#c0bfbc",
+        "#7a7880", "#ff6b72", "#57e389", "#f8e45c", "#78b4ff", "#d58be0", "#6fdcf5", "#f6f5f4",
+    ],
+};
+
+/// Uses light or dark colors like the rest of the window, also when that changes.
+fn follow_color_scheme(terminal: &vte::Terminal) {
+    let style = adw::StyleManager::default();
+    set_colors(terminal, style.is_dark());
+    let weak = terminal.downgrade();
+    let handler = style.connect_dark_notify(move |style| {
+        if let Some(terminal) = weak.upgrade() {
+            set_colors(&terminal, style.is_dark());
+        }
+    });
+    let handler = Cell::new(Some(handler));
+    terminal.connect_destroy(move |_| {
+        if let Some(handler) = handler.take() {
+            style.disconnect(handler);
+        }
+    });
+}
+
+fn set_colors(terminal: &vte::Terminal, dark: bool) {
+    let colors = if dark { &DARK } else { &LIGHT };
+    let parse = |color: &str| gdk::RGBA::parse(color).expect("the color is valid");
+    let palette = colors.palette.map(parse);
+    terminal.set_colors(
+        Some(&parse(colors.text)),
+        Some(&parse(colors.background)),
+        &palette.each_ref(),
+    );
+}
+
 /// Copying and pasting, with the keys other terminals use and a menu.
 fn add_clipboard(terminal: &vte::Terminal) {
     let actions = gio::SimpleActionGroup::new();
@@ -295,6 +354,19 @@ fn add_clipboard(terminal: &vte::Terminal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colors_are_valid() {
+        for colors in [&LIGHT, &DARK] {
+            for color in colors
+                .palette
+                .iter()
+                .chain([&colors.text, &colors.background])
+            {
+                assert!(gdk::RGBA::parse(*color).is_ok(), "{color}");
+            }
+        }
+    }
 
     #[test]
     fn only_a_shell_that_ran_closes_its_tab() {
