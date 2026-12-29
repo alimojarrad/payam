@@ -4,8 +4,8 @@ A file transfer app for Linux, built on SSH, with a terminal attached.
 
 **Early development.** So far there is a window with two panes, each showing
 folders on this computer or a server, that copies files and whole folders between
-them. A command-line tool does the same for testing. See the [proposal](proposal.md) for
-the plan and [PHASES.md](PHASES.md) for progress.
+them. It also opens terminals on those servers. A command-line tool copies files
+too, for testing.
 
 ## Try it
 

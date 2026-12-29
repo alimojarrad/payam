@@ -29,8 +29,8 @@ Everything else: a single run.
 | Files of 4 KiB, 100 ms latency | upload | 186 files/s | 2 files/s | 557 files/s |
 | | download | 212 files/s | 2 files/s | 542 files/s |
 
-With latency the samples are smaller than the targets in the
-[proposal](proposal.md) ask for, because `sftp` would need more than an hour for
+With latency the samples are smaller than the original
+targets asked for, because `sftp` would need more than an hour for
 10,000 files: 128 MiB instead of 1 GiB, and 1,000 small files, or 20 for `sftp`.
 
 `rsync` is still faster for small files on a slow network. It runs its own

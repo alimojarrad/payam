@@ -262,7 +262,7 @@ impl Location {
         }
     }
 
-    /// `None` between two servers, which is planned for a later phase.
+    /// `None` between two servers, which is not supported yet.
     pub fn direction_to(&self, other: &Self) -> Option<Direction> {
         match (self, other) {
             (Self::Local, Self::Local) => Some(Direction::Local),
