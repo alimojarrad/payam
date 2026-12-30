@@ -2,22 +2,25 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::rc::{self, Rc};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{glib, pango};
 use payam_core::{Disk, Error, Process, Resources, Space};
+use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
-use crate::location::{Context, Login};
+use crate::location::{Context, Login, in_background};
 use crate::pane::describe;
 
 const INTERVAL: Duration = Duration::from_secs(1);
+/// While nobody is looking. Less than [`GAP`].
+const HIDDEN_INTERVAL: Duration = Duration::from_secs(5);
 /// How much time the graphs show.
 const HISTORY: Duration = Duration::from_secs(120);
-/// Values further apart are not joined, such as when the tab was hidden.
+/// Values further apart are not joined, such as when the login had ended.
 const GAP: Duration = Duration::from_secs(10);
 /// From this share on, a disk is almost full.
 const ALMOST_FULL: f64 = 0.9;
@@ -31,13 +34,101 @@ const LOADING: &str = "loading";
 const CARDS: &str = "cards";
 const FAILED: &str = "failed";
 
-/// What the graphs of one server show. Outlives the tab, so that they are still
-/// there when it is opened again.
-#[derive(Clone, Default)]
-pub struct History {
+/// Measures how busy one server is, from when its tab is first opened until the
+/// login ends. Outlives the tab, so that the graphs have no gaps.
+#[derive(Default)]
+pub struct Watch {
     cpu: Values,
     memory: Values,
     network: Values,
+    latest: RefCell<Option<Resources>>,
+    /// The login that is measured, which this does not keep open.
+    login: RefCell<Weak<Login>>,
+    is_running: Cell<bool>,
+    view: RefCell<rc::Weak<ResourcesView>>,
+    /// Wakes the task when the tab becomes visible.
+    shown: Notify,
+    task: RefCell<Option<glib::JoinHandle<()>>>,
+}
+
+impl Watch {
+    /// Shows the numbers in `view` from now on.
+    fn show_in(self: &Rc<Self>, view: &Rc<ResourcesView>, runtime: &Handle, login: &Arc<Login>) {
+        self.view.replace(Rc::downgrade(view));
+        let is_same = self.login.borrow().as_ptr() == Arc::as_ptr(login);
+        if !(self.is_running.get() && is_same) {
+            self.start(runtime.clone(), login.clone());
+        } else if let Some(latest) = &*self.latest.borrow() {
+            view.show(latest);
+        }
+    }
+
+    fn view(&self) -> Option<Rc<ResourcesView>> {
+        self.view.borrow().upgrade()
+    }
+
+    fn start(self: &Rc<Self>, runtime: Handle, login: Arc<Login>) {
+        self.login.replace(Arc::downgrade(&login));
+        self.is_running.set(true);
+        let weak = Rc::downgrade(self);
+        let task = glib::spawn_future_local(async move {
+            let error = measure(&weak, &runtime, login).await;
+            let Some(this) = weak.upgrade() else { return };
+            this.is_running.set(false);
+            if let (Err(error), Some(view)) = (error, this.view()) {
+                view.fail(&error);
+            }
+        });
+        if let Some(old) = self.task.replace(Some(task)) {
+            old.abort();
+        }
+    }
+
+    fn add(&self, resources: &Resources) {
+        add_value(&self.cpu, resources.cpu);
+        add_value(&self.memory, resources.memory.share());
+        add_value(&self.network, resources.received + resources.sent);
+        self.latest.replace(Some(resources.clone()));
+        if let Some(view) = self.view() {
+            view.show(resources);
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Asks the server again and again, until that fails.
+async fn measure(
+    watch: &rc::Weak<Watch>,
+    runtime: &Handle,
+    login: Arc<Login>,
+) -> Result<(), Error> {
+    let start = async move { login.connection().resources().await };
+    let mut monitor = in_background(runtime, start).await?;
+    loop {
+        let sample = async move { (monitor.sample().await, monitor) };
+        let (sample, returned) = in_background(runtime, sample).await;
+        monitor = returned;
+        let Some(watch) = watch.upgrade() else {
+            return Ok(());
+        };
+        watch.add(&sample?);
+        let is_visible = || watch.view().is_some_and(|view| view.widget.is_mapped());
+        if is_visible() {
+            glib::timeout_future(INTERVAL).await;
+        } else {
+            tokio::select! {
+                () = glib::timeout_future(HIDDEN_INTERVAL) => {}
+                () = watch.shown.notified() => {}
+            }
+        }
+    }
 }
 
 pub struct ResourcesView {
@@ -53,16 +144,15 @@ pub struct ResourcesView {
     /// What the cards show now.
     shown: RefCell<Option<Resources>>,
     has_failed: Cell<bool>,
-    task: RefCell<Option<glib::JoinHandle<()>>>,
 }
 
 impl ResourcesView {
-    pub fn new(context: Rc<Context>, login: Arc<Login>) -> Rc<Self> {
+    pub fn new(context: &Context, login: &Arc<Login>) -> Rc<Self> {
         let percent = |share: f64| format!("{:.0}%", share * 100.0);
-        let history = context.history(login.host());
-        let cpu = GraphCard::new("CPU", Some(1.0), percent, history.cpu);
-        let memory = GraphCard::new("Memory", Some(1.0), percent, history.memory);
-        let network = GraphCard::new("Network", None, speed, history.network);
+        let watch = context.watch(login.host());
+        let cpu = GraphCard::new("CPU", Some(1.0), percent, watch.cpu.clone());
+        let memory = GraphCard::new("Memory", Some(1.0), percent, watch.memory.clone());
+        let network = GraphCard::new("Network", None, speed, watch.network.clone());
         let graphs = gtk::Box::builder()
             .spacing(SPACING)
             .homogeneous(true)
@@ -143,9 +233,14 @@ impl ResourcesView {
             processes,
             shown: RefCell::default(),
             has_failed: Cell::new(false),
-            task: RefCell::default(),
         });
-        this.watch(context, login);
+        let shown = Rc::downgrade(&watch);
+        this.widget.connect_map(move |_| {
+            if let Some(watch) = shown.upgrade() {
+                watch.shown.notify_waiters();
+            }
+        });
+        watch.show_in(&this, &context.runtime, login);
         this
     }
 
@@ -164,55 +259,26 @@ impl ResourcesView {
         self.widget.set_visible_child_name(FAILED);
     }
 
-    /// Asks the server again and again, but only while the tab is visible.
-    fn watch(self: &Rc<Self>, context: Rc<Context>, login: Arc<Login>) {
-        let shown = Rc::new(Notify::new());
-        let on_map = shown.clone();
-        self.widget.connect_map(move |_| on_map.notify_one());
-
-        let weak = Rc::downgrade(self);
-        let task = glib::spawn_future_local(async move {
-            let start = async move { login.connection().resources().await };
-            let mut monitor = match context.in_background(start).await {
-                Ok(monitor) => monitor,
-                Err(error) => {
-                    if let Some(this) = weak.upgrade() {
-                        this.fail(&error);
-                    }
-                    return;
-                }
-            };
-            loop {
-                while weak.upgrade().is_some_and(|this| !this.widget.is_mapped()) {
-                    shown.notified().await;
-                }
-                let sample = async move { (monitor.sample().await, monitor) };
-                let (sample, returned) = context.in_background(sample).await;
-                monitor = returned;
-                let Some(this) = weak.upgrade() else { return };
-                match sample {
-                    Ok(resources) => this.show(&resources),
-                    Err(error) => return this.fail(&error),
-                }
-                drop(this);
-                glib::timeout_future(INTERVAL).await;
-            }
-        });
-        self.task.replace(Some(task));
-    }
-
     fn show(&self, resources: &Resources) {
         let cores = match resources.cores {
             1 => "1 core".to_owned(),
             cores => format!("{cores} cores"),
         };
-        self.cpu.add(resources.cpu, &cores);
+        self.cpu.show(resources.cpu, &cores);
         let memory = &resources.memory;
-        let detail = format!("{} of {}", size(memory.used), size(memory.total));
-        self.memory.add(memory.share(), &detail);
+        let [used, total] = [memory.used as f64, memory.total as f64];
+        let (scale, unit) = unit(total);
+        let detail = format!("{} of {} {unit}", short(used / scale), short(total / scale));
+        self.memory.show(memory.share(), &detail);
         let (received, sent) = (resources.received, resources.sent);
-        let detail = format!("↓ {}  ↑ {}", short_size(received), short_size(sent));
-        self.network.add(received + sent, &detail);
+        // One unit for both, because there is little space.
+        let (scale, unit) = self::unit(received.max(sent));
+        let detail = format!(
+            "↓ {} ↑ {} {unit}",
+            short(received / scale),
+            short(sent / scale)
+        );
+        self.network.show(received + sent, &detail);
 
         let last = self.shown.replace(Some(resources.clone()));
         let is_new = |changed: fn(&Resources, &Resources) -> bool| {
@@ -247,14 +313,6 @@ impl ResourcesView {
     }
 }
 
-impl Drop for ResourcesView {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
-    }
-}
-
 type Values = Rc<RefCell<VecDeque<(Instant, f64)>>>;
 
 /// A name, one large number, and how it changed lately.
@@ -263,7 +321,6 @@ struct GraphCard {
     detail: gtk::Label,
     value: gtk::Label,
     graph: gtk::DrawingArea,
-    values: Values,
     describe: fn(f64) -> String,
 }
 
@@ -345,22 +402,25 @@ impl GraphCard {
             detail,
             value,
             graph,
-            values,
             describe,
         }
     }
 
-    fn add(&self, value: f64, detail: &str) {
+    /// The value has to be in the graph already.
+    fn show(&self, value: f64, detail: &str) {
         self.detail.set_label(detail);
         self.value.set_label(&(self.describe)(value));
-        let mut values = self.values.borrow_mut();
-        let now = Instant::now();
-        values.push_back((now, value));
-        // One older value is kept, to draw up to the edge.
-        while values.get(1).is_some_and(|(time, _)| now - *time > HISTORY) {
-            values.pop_front();
-        }
         self.graph.queue_draw();
+    }
+}
+
+fn add_value(values: &Values, value: f64) {
+    let mut values = values.borrow_mut();
+    let now = Instant::now();
+    values.push_back((now, value));
+    // One older value is kept, to draw up to the edge.
+    while values.get(1).is_some_and(|(time, _)| now - *time > HISTORY) {
+        values.pop_front();
     }
 }
 
@@ -387,6 +447,16 @@ fn draw(
     let (red, green, blue) = (color.red(), color.green(), color.blue());
     context.set_line_width(2.0);
     context.set_line_join(gtk::cairo::LineJoin::Round);
+    // Where nothing is known, a faint dashed line shows that this is on purpose.
+    context.set_dash(&[3.0, 5.0], 0.0);
+    context.set_source_rgba(red.into(), green.into(), blue.into(), 0.4);
+    for pair in values.windows(2).filter(|pair| pair[1].0 - pair[0].0 > GAP) {
+        let ((x1, y1), (x2, y2)) = (point(&pair[0]), point(&pair[1]));
+        context.move_to(x1, y1);
+        context.line_to(x2, y2);
+        context.stroke()?;
+    }
+    context.set_dash(&[], 0.0);
     for part in values.chunk_by(|a, b| b.0 - a.0 <= GAP) {
         let points: Vec<_> = part.iter().map(point).collect();
         let (first, last) = (points[0], points[points.len() - 1]);
@@ -531,14 +601,22 @@ fn speed(bytes: f64) -> String {
 
 /// Never in single bytes, which would take more space and mean less.
 fn short_size(bytes: f64) -> String {
-    let (unit, name) = match bytes {
+    let (scale, unit) = unit(bytes);
+    format!("{} {unit}", short(bytes / scale))
+}
+
+fn unit(bytes: f64) -> (f64, &'static str) {
+    match bytes {
         ..999_500.0 => (1e3, "kB"),
         ..999_500_000.0 => (1e6, "MB"),
         _ => (1e9, "GB"),
-    };
-    let value = bytes / unit;
+    }
+}
+
+/// With a decimal only where it matters.
+fn short(value: f64) -> String {
     let decimals = usize::from(value < 9.95);
-    format!("{value:.decimals$} {name}")
+    format!("{value:.decimals$}")
 }
 
 #[cfg(test)]

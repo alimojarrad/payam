@@ -57,7 +57,8 @@ It stays open if the pane is disconnected.
 
 F7 shows how busy a Linux server is: its processor, memory, network, disks and
 busiest processes. Nothing has to be installed there. The numbers are updated
-every second, but only while they are visible. Processes in Docker
+every second, or every five seconds while the tab is hidden or closed, until you
+disconnect. Processes in Docker
 containers show the container's name if you may use Docker on that server.
 
 The command-line tool works without a window:
