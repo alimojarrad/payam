@@ -31,6 +31,15 @@ const LOADING: &str = "loading";
 const CARDS: &str = "cards";
 const FAILED: &str = "failed";
 
+/// What the graphs of one server show. Outlives the tab, so that they are still
+/// there when it is opened again.
+#[derive(Clone, Default)]
+pub struct History {
+    cpu: Values,
+    memory: Values,
+    network: Values,
+}
+
 pub struct ResourcesView {
     pub widget: gtk::Stack,
     /// Pressed to connect again after a failure.
@@ -50,9 +59,10 @@ pub struct ResourcesView {
 impl ResourcesView {
     pub fn new(context: Rc<Context>, login: Arc<Login>) -> Rc<Self> {
         let percent = |share: f64| format!("{:.0}%", share * 100.0);
-        let cpu = GraphCard::new("CPU", Some(1.0), percent);
-        let memory = GraphCard::new("Memory", Some(1.0), percent);
-        let network = GraphCard::new("Network", None, speed);
+        let history = context.history(login.host());
+        let cpu = GraphCard::new("CPU", Some(1.0), percent, history.cpu);
+        let memory = GraphCard::new("Memory", Some(1.0), percent, history.memory);
+        let network = GraphCard::new("Network", None, speed, history.network);
         let graphs = gtk::Box::builder()
             .spacing(SPACING)
             .homogeneous(true)
@@ -259,7 +269,7 @@ struct GraphCard {
 
 impl GraphCard {
     /// Without a `top`, the graph is scaled to its largest value.
-    fn new(name: &str, top: Option<f64>, describe: fn(f64) -> String) -> Self {
+    fn new(name: &str, top: Option<f64>, describe: fn(f64) -> String, values: Values) -> Self {
         let title = gtk::Label::builder()
             .label(name)
             .xalign(0.0)
@@ -286,7 +296,6 @@ impl GraphCard {
         head.append(&line);
         head.append(&value);
 
-        let values = Values::default();
         let graph = gtk::DrawingArea::builder()
             .height_request(40)
             .vexpand(true)

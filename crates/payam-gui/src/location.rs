@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use crate::folders::Folders;
 use crate::keyring;
 use crate::prompts;
+use crate::resources::History;
 use crate::settings::Settings;
 
 /// What all panes share.
@@ -27,6 +28,8 @@ pub struct Context {
     ssh_config: Option<PathBuf>,
     /// Open logins by host, so that a second pane need not log in again.
     logins: RefCell<HashMap<String, Weak<Login>>>,
+    /// How busy each host was lately.
+    histories: RefCell<HashMap<String, History>>,
 }
 
 impl Context {
@@ -37,6 +40,7 @@ impl Context {
             folders: Folders::new(),
             ssh_config,
             logins: RefCell::default(),
+            histories: RefCell::default(),
         }
     }
 
@@ -83,6 +87,12 @@ impl Context {
                 .map_or(host.as_str(), |(_, host)| host);
             host == name && login.strong_count() > 0
         })
+    }
+
+    /// Shared by all tabs for this host, also later ones.
+    pub fn history(&self, host: &str) -> History {
+        let mut histories = self.histories.borrow_mut();
+        histories.entry(host.to_owned()).or_default().clone()
     }
 
     fn login(&self, host: &str) -> Option<Arc<Login>> {
