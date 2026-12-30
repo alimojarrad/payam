@@ -45,6 +45,8 @@ pub struct Pane {
     leave: gtk::Button,
     /// Pressed to open a terminal. Only shown for servers.
     pub terminal: gtk::Button,
+    /// Pressed to show how busy the server is. Only shown for servers.
+    pub resources: gtk::Button,
     path: gtk::Entry,
     up: gtk::Button,
     /// Pressed to copy the selected file to the other pane.
@@ -98,6 +100,7 @@ impl Pane {
             .build();
         let leave = icon_button("network-server-symbolic", "");
         let terminal = icon_button("utilities-terminal-symbolic", "Open Terminal (F4)");
+        let resources = icon_button("payam-resources-symbolic", "System Resources (F7)");
         let copy = icon_button(copy_icon, "Copy to the Other Pane (Ctrl+Enter)");
         let up = icon_button(
             "go-up-symbolic",
@@ -125,6 +128,7 @@ impl Pane {
             name.upcast_ref(),
             busy.upcast_ref(),
             menu.upcast_ref(),
+            resources.upcast_ref(),
             terminal.upcast_ref(),
             leave.upcast_ref(),
         ]);
@@ -158,6 +162,7 @@ impl Pane {
             name,
             leave,
             terminal,
+            resources,
             path,
             up,
             copy,
@@ -225,6 +230,7 @@ impl Pane {
             ("<Alt>Up", this.up.upcast_ref()),
             ("F5", refresh.upcast_ref()),
             ("F4", this.terminal.upcast_ref()),
+            ("F7", this.resources.upcast_ref()),
             ("<Control>Return", this.copy.upcast_ref()),
             ("<Control>KP_Enter", this.copy.upcast_ref()),
         ]);
@@ -335,6 +341,7 @@ impl Pane {
         };
         let is_remote = matches!(location, Location::Remote(_));
         self.terminal.set_visible(is_remote);
+        self.resources.set_visible(is_remote);
         self.leave.set_icon_name(icon);
         self.leave.set_tooltip_text(Some(tooltip));
         self.path.set_text(&folder.to_string_lossy());

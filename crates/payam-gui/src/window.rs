@@ -128,6 +128,13 @@ impl Window {
                     this.terminals.open(remote.login.clone());
                 }
             });
+            let (weak, from) = (Rc::downgrade(&this), Rc::downgrade(pane));
+            pane.resources.connect_clicked(move |_| {
+                let place = from.upgrade().and_then(|pane| pane.place());
+                if let (Some(this), Some((Location::Remote(remote), _))) = (weak.upgrade(), place) {
+                    this.terminals.open_resources(remote.login.clone());
+                }
+            });
         }
         for to in 0..2 {
             let weak = Rc::downgrade(&this);

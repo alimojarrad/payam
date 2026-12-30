@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <!-- GTK looks for icons here because of the application's identifier. -->
+  <gresource prefix="/io/github/alimojarrad/Payam">
+    <file>icons/scalable/actions/payam-resources-symbolic.svg</file>
+  </gresource>
+</gresources>
