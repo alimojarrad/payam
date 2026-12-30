@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use gtk::prelude::*;
@@ -17,7 +18,7 @@ use tokio::sync::mpsc;
 use crate::folders::Folders;
 use crate::keyring;
 use crate::prompts;
-use crate::resources::History;
+use crate::resources::Watch;
 use crate::settings::Settings;
 
 /// What all panes share.
@@ -28,8 +29,8 @@ pub struct Context {
     ssh_config: Option<PathBuf>,
     /// Open logins by host, so that a second pane need not log in again.
     logins: RefCell<HashMap<String, Weak<Login>>>,
-    /// How busy each host was lately.
-    histories: RefCell<HashMap<String, History>>,
+    /// How busy each host is and was lately.
+    watches: RefCell<HashMap<String, Rc<Watch>>>,
 }
 
 impl Context {
@@ -40,7 +41,7 @@ impl Context {
             folders: Folders::new(),
             ssh_config,
             logins: RefCell::default(),
-            histories: RefCell::default(),
+            watches: RefCell::default(),
         }
     }
 
@@ -90,9 +91,9 @@ impl Context {
     }
 
     /// Shared by all tabs for this host, also later ones.
-    pub fn history(&self, host: &str) -> History {
-        let mut histories = self.histories.borrow_mut();
-        histories.entry(host.to_owned()).or_default().clone()
+    pub fn watch(&self, host: &str) -> Rc<Watch> {
+        let mut watches = self.watches.borrow_mut();
+        watches.entry(host.to_owned()).or_default().clone()
     }
 
     fn login(&self, host: &str) -> Option<Arc<Login>> {
@@ -155,19 +156,28 @@ impl Context {
         T: Send + 'static,
         F: Future<Output = T> + Send + 'static,
     {
-        struct AbortOnDrop(tokio::task::AbortHandle);
-        impl Drop for AbortOnDrop {
-            fn drop(&mut self) {
-                self.0.abort();
-            }
+        in_background(&self.runtime, work)
+    }
+}
+
+/// See [`Context::in_background`].
+pub fn in_background<T, F>(runtime: &Handle, work: F) -> impl Future<Output = T> + use<T, F>
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
         }
-        // Not started before it is awaited, which would escape the guard.
-        let runtime = self.runtime.clone();
-        async move {
-            let task = runtime.spawn(work);
-            let _guard = AbortOnDrop(task.abort_handle());
-            task.await.expect("background work does not panic")
-        }
+    }
+    // Not started before it is awaited, which would escape the guard.
+    let runtime = runtime.clone();
+    async move {
+        let task = runtime.spawn(work);
+        let _guard = AbortOnDrop(task.abort_handle());
+        task.await.expect("background work does not panic")
     }
 }
 

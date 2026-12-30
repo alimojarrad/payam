@@ -195,7 +195,7 @@ impl Terminals {
     }
 
     fn add_resources(self: &Rc<Self>, login: Arc<Login>) {
-        let view = ResourcesView::new(self.context.clone(), login.clone());
+        let view = ResourcesView::new(&self.context, &login);
         let page = self.view.append(&view.widget);
         page.set_title(&format!("Resources on {}", login.host()));
         page.set_icon(Some(&gio::ThemedIcon::new("payam-resources-symbolic")));
