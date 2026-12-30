@@ -1,4 +1,4 @@
-//! Terminals on servers, as tabs below the panes.
+//! Terminals on servers, and how busy those are, as tabs below the panes.
 
 use std::cell::{Cell, RefCell};
 use std::os::unix::process::ExitStatusExt;
@@ -14,6 +14,7 @@ use vte::prelude::*;
 
 use crate::location::{Context, Login};
 use crate::pane::describe;
+use crate::resources::ResourcesView;
 
 /// Space between lines, as a factor of their height.
 const LINE_HEIGHT: f64 = 1.1;
@@ -28,6 +29,8 @@ struct Tab {
     page: adw::TabPage,
     /// Keeps the login open, also after the pane was disconnected.
     login: Arc<Login>,
+    /// `None` for terminals.
+    resources: Option<Rc<ResourcesView>>,
 }
 
 pub struct Terminals {
@@ -74,7 +77,7 @@ impl Terminals {
         this
     }
 
-    /// The hosts that terminals are open on.
+    /// The hosts that tabs are open for.
     pub fn hosts(&self) -> Vec<String> {
         let tabs = self.tabs.borrow();
         tabs.iter().map(|tab| tab.login.host().to_owned()).collect()
@@ -110,6 +113,7 @@ impl Terminals {
         self.tabs.borrow_mut().push(Tab {
             page: page.clone(),
             login,
+            resources: None,
         });
         self.widget.set_visible(true);
         self.view.set_selected_page(&page);
@@ -177,6 +181,68 @@ impl Terminals {
 }
 
 impl Terminals {
+    /// Shows how busy a server is. Each one needs only one such tab.
+    pub fn open_resources(self: &Rc<Self>, login: Arc<Login>) {
+        let open = self.tabs.borrow().iter().find_map(|tab| {
+            let view = tab.resources.clone()?;
+            (tab.login.host() == login.host()).then(|| (tab.page.clone(), view))
+        });
+        match open {
+            Some((page, view)) if view.has_failed() => self.replace_resources(&page, login),
+            Some((page, _)) => self.view.set_selected_page(&page),
+            None => self.add_resources(login),
+        }
+    }
+
+    fn add_resources(self: &Rc<Self>, login: Arc<Login>) {
+        let view = ResourcesView::new(self.context.clone(), login.clone());
+        let page = self.view.append(&view.widget);
+        page.set_title(&format!("Resources on {}", login.host()));
+        page.set_icon(Some(&gio::ThemedIcon::new("payam-resources-symbolic")));
+        let (this, weak) = (Rc::downgrade(self), page.downgrade());
+        view.retry.connect_clicked(move |button| {
+            if let (Some(this), Some(page)) = (this.upgrade(), weak.upgrade()) {
+                button.set_sensitive(false);
+                glib::spawn_future_local(this.retry_resources(page));
+            }
+        });
+        self.tabs.borrow_mut().push(Tab {
+            page: page.clone(),
+            login,
+            resources: Some(view),
+        });
+        self.widget.set_visible(true);
+        self.view.set_selected_page(&page);
+    }
+
+    /// Puts a new tab in the place of one that has failed.
+    fn replace_resources(self: &Rc<Self>, page: &adw::TabPage, login: Arc<Login>) {
+        let position = self.view.page_position(page);
+        self.add_resources(login);
+        self.view.close_page(page);
+        if let Some(new) = self.view.selected_page() {
+            self.view.reorder_page(&new, position);
+        }
+    }
+
+    /// Logs in again if that is needed.
+    async fn retry_resources(self: Rc<Self>, page: adw::TabPage) {
+        let Some(host) = self.host_of(&page) else {
+            return;
+        };
+        let opened = self.context.connect(&host, &self.widget).await;
+        // The tab may have been closed in the meantime.
+        let view = self.tabs.borrow().iter().find_map(|tab| {
+            let view = tab.resources.clone()?;
+            (tab.page == page).then_some(view)
+        });
+        match (opened, view) {
+            (Ok((remote, _)), Some(_)) => self.replace_resources(&page, remote.login.clone()),
+            (Err(error), Some(view)) => view.fail(&error),
+            (_, None) => {}
+        }
+    }
+
     /// Starts a new shell when Enter is pressed in a terminal that has ended.
     fn offer_to_reconnect(self: &Rc<Self>, terminal: &vte::Terminal, page: &adw::TabPage) {
         terminal.feed(b"Press Enter to connect again.\r\n");

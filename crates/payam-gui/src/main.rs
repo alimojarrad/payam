@@ -3,6 +3,7 @@ mod keyring;
 mod location;
 mod pane;
 mod prompts;
+mod resources;
 mod settings;
 mod terminals;
 mod transfers;
@@ -35,6 +36,7 @@ fn main() -> ExitCode {
         return code;
     }
     let cli = Cli::parse();
+    gtk::gio::resources_register_include!("payam.gresource").expect("the icons are built in");
 
     // Network and disk work runs here, so that the window never freezes.
     let runtime = tokio::runtime::Runtime::new().expect("threads can be started");

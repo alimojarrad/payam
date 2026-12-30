@@ -24,6 +24,12 @@ pub enum Error {
     #[error("could not start SFTP on {host}: {reason}")]
     SftpStart { host: String, reason: String },
 
+    #[error("could not read how busy {host} is: {reason}")]
+    Resources { host: String, reason: String },
+
+    #[error("{host} does not seem to run Linux, so its resources cannot be shown")]
+    NotLinux { host: String },
+
     #[error("could not list {}", path.display())]
     List {
         path: PathBuf,

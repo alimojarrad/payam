@@ -23,3 +23,26 @@
 vte-terminal {
   padding: 8px 12px;
 }
+
+/* How busy a server is. */
+.resource-value {
+  font-size: 1.5em;
+  font-weight: bold;
+}
+
+.resource-graph {
+  color: @accent_color;
+}
+
+.resource-tile {
+  padding: 10px 12px;
+}
+
+progressbar.resource-bar > trough,
+progressbar.resource-bar > trough > progress {
+  min-height: 8px;
+}
+
+progressbar.almost-full > trough > progress {
+  background-color: @warning_color;
+}

@@ -11,7 +11,7 @@ use tokio::process::Command;
 
 use crate::prompt::{Password, PromptServer, SavedPassword};
 use crate::shell::Shell;
-use crate::{Error, PromptHandler, SftpSession};
+use crate::{Error, PromptHandler, ResourceMonitor, SftpSession};
 
 /// If Payam is killed, the login closes by itself after this many idle seconds.
 const ORPHAN_TIMEOUT_SECS: u32 = 15;
@@ -171,9 +171,7 @@ impl Connection {
         let options = SftpOptions::new().flush_interval(std::time::Duration::ZERO);
         match Sftp::new(stdin, stdout, options).await {
             Ok(sftp) => {
-                let mut ssh = self.shared_ssh();
-                ssh.args(["--", &self.host]);
-                let ssh = ssh.get_args().map(ToOwned::to_owned).collect();
+                let ssh = self.shell_args();
                 Ok(SftpSession::new(
                     sftp,
                     self.host.clone(),
@@ -195,6 +193,18 @@ impl Connection {
                 })
             }
         }
+    }
+
+    /// Starts to watch how busy the server is, without logging in again.
+    pub async fn resources(&self) -> Result<ResourceMonitor, Error> {
+        ResourceMonitor::start(&self.host, &self.shell_args()).await
+    }
+
+    /// Arguments for `ssh` to run a command, up to and including the host.
+    fn shell_args(&self) -> Vec<OsString> {
+        let mut ssh = self.shared_ssh();
+        ssh.args(["--", &self.host]);
+        ssh.get_args().map(ToOwned::to_owned).collect()
     }
 
     /// The program and arguments that show a shell on the server, over the open
