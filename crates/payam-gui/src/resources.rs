@@ -16,12 +16,12 @@ use crate::location::{Context, Login, in_background};
 use crate::pane::describe;
 
 const INTERVAL: Duration = Duration::from_secs(1);
-/// While nobody is looking. Less than [`GAP`].
+/// While nobody is looking.
 const HIDDEN_INTERVAL: Duration = Duration::from_secs(5);
 /// How much time the graphs show.
 const HISTORY: Duration = Duration::from_secs(120);
-/// Values further apart are not joined, such as when the login had ended.
-const GAP: Duration = Duration::from_secs(10);
+/// How far from a value its tooltip is shown.
+const TOOLTIP_REACH: Duration = Duration::from_secs(10);
 /// From this share on, a disk is almost full.
 const ALMOST_FULL: f64 = 0.9;
 /// Disks and swap together.
@@ -41,6 +41,7 @@ pub struct Watch {
     cpu: Values,
     memory: Values,
     network: Values,
+    /// Of the current login.
     latest: RefCell<Option<Resources>>,
     /// The login that is measured, which this does not keep open.
     login: RefCell<Weak<Login>>,
@@ -70,6 +71,7 @@ impl Watch {
     fn start(self: &Rc<Self>, runtime: Handle, login: Arc<Login>) {
         self.login.replace(Arc::downgrade(&login));
         self.is_running.set(true);
+        self.latest.take();
         let weak = Rc::downgrade(self);
         let task = glib::spawn_future_local(async move {
             let error = measure(&weak, &runtime, login).await;
@@ -85,10 +87,10 @@ impl Watch {
     }
 
     fn add(&self, resources: &Resources) {
-        add_value(&self.cpu, resources.cpu);
-        add_value(&self.memory, resources.memory.share());
-        add_value(&self.network, resources.received + resources.sent);
-        self.latest.replace(Some(resources.clone()));
+        let follows = self.latest.replace(Some(resources.clone())).is_some();
+        add_value(&self.cpu, resources.cpu, follows);
+        add_value(&self.memory, resources.memory.share(), follows);
+        add_value(&self.network, resources.received + resources.sent, follows);
         if let Some(view) = self.view() {
             view.show(resources);
         }
@@ -313,7 +315,16 @@ impl ResourcesView {
     }
 }
 
-type Values = Rc<RefCell<VecDeque<(Instant, f64)>>>;
+type Values = Rc<RefCell<VecDeque<Value>>>;
+
+#[derive(Clone, Copy)]
+struct Value {
+    time: Instant,
+    value: f64,
+    /// Whether it was measured without a break since the one before. An answer
+    /// that came late is no break, because it covers all the time until then.
+    follows: bool,
+}
 
 /// A name, one large number, and how it changed lately.
 struct GraphCard {
@@ -368,24 +379,24 @@ impl GraphCard {
         let hovered = values.clone();
         graph.connect_query_tooltip(move |graph, x, _, keyboard, tooltip| {
             let values = hovered.borrow();
-            let Some((newest, _)) = values.back().filter(|_| !keyboard) else {
+            let Some(newest) = values.back().filter(|_| !keyboard) else {
                 return false;
             };
             let from_right = 1.0 - f64::from(x) / f64::from(graph.width().max(1));
             let wanted = HISTORY.mul_f64(from_right.clamp(0.0, 1.0));
-            let age = |time: &Instant| newest.duration_since(*time);
+            let age = |value: &Value| newest.time - value.time;
             let nearest = values
                 .iter()
-                .min_by_key(|(time, _)| age(time).abs_diff(wanted))
-                .filter(|(time, _)| age(time).abs_diff(wanted) < GAP);
-            let Some((time, value)) = nearest else {
+                .min_by_key(|value| age(value).abs_diff(wanted))
+                .filter(|value| age(value).abs_diff(wanted) < TOOLTIP_REACH);
+            let Some(nearest) = nearest else {
                 return false;
             };
-            let ago = match age(time).as_secs_f64().round() as u64 {
+            let ago = match age(nearest).as_secs_f64().round() as u64 {
                 0 => "now".to_owned(),
                 seconds => format!("{seconds} s ago"),
             };
-            tooltip.set_text(Some(&format!("{}, {ago}", describe(*value))));
+            tooltip.set_text(Some(&format!("{}, {ago}", describe(nearest.value))));
             true
         });
 
@@ -414,12 +425,16 @@ impl GraphCard {
     }
 }
 
-fn add_value(values: &Values, value: f64) {
+fn add_value(values: &Values, value: f64, follows: bool) {
     let mut values = values.borrow_mut();
-    let now = Instant::now();
-    values.push_back((now, value));
+    let time = Instant::now();
+    values.push_back(Value {
+        time,
+        value,
+        follows,
+    });
     // One older value is kept, to draw up to the edge.
-    while values.get(1).is_some_and(|(time, _)| now - *time > HISTORY) {
+    while values.get(1).is_some_and(|old| time - old.time > HISTORY) {
         values.pop_front();
     }
 }
@@ -429,35 +444,35 @@ fn draw(
     context: &gtk::cairo::Context,
     color: &gtk::gdk::RGBA,
     (width, height): (f64, f64),
-    values: &VecDeque<(Instant, f64)>,
+    values: &VecDeque<Value>,
     top: Option<f64>,
 ) -> Result<(), gtk::cairo::Error> {
-    let Some((newest, _)) = values.back() else {
+    let Some(newest) = values.back() else {
         return Ok(());
     };
-    let largest = values.iter().map(|(_, value)| *value).fold(0.0, f64::max);
+    let largest = values.iter().map(|value| value.value).fold(0.0, f64::max);
     let top = top.unwrap_or_else(|| (largest * 1.2).max(QUIET_NETWORK));
-    let point = |(time, value): &(Instant, f64)| {
-        let age = newest.duration_since(*time).as_secs_f64() / HISTORY.as_secs_f64();
+    let point = |value: &Value| {
+        let age = (newest.time - value.time).as_secs_f64() / HISTORY.as_secs_f64();
         // Leaves space for the width of the line.
-        let y = height - 1.0 - (value / top).min(1.0) * (height - 3.0).max(0.0);
+        let y = height - 1.0 - (value.value / top).min(1.0) * (height - 3.0).max(0.0);
         (width * (1.0 - age), y)
     };
     let values: Vec<_> = values.iter().copied().collect();
     let (red, green, blue) = (color.red(), color.green(), color.blue());
     context.set_line_width(2.0);
     context.set_line_join(gtk::cairo::LineJoin::Round);
-    // Where nothing is known, a faint dashed line shows that this is on purpose.
+    // Where the login had ended, a faint dashed line shows that this is on purpose.
     context.set_dash(&[3.0, 5.0], 0.0);
     context.set_source_rgba(red.into(), green.into(), blue.into(), 0.4);
-    for pair in values.windows(2).filter(|pair| pair[1].0 - pair[0].0 > GAP) {
+    for pair in values.windows(2).filter(|pair| !pair[1].follows) {
         let ((x1, y1), (x2, y2)) = (point(&pair[0]), point(&pair[1]));
         context.move_to(x1, y1);
         context.line_to(x2, y2);
         context.stroke()?;
     }
     context.set_dash(&[], 0.0);
-    for part in values.chunk_by(|a, b| b.0 - a.0 <= GAP) {
+    for part in values.chunk_by(|_, next| next.follows) {
         let points: Vec<_> = part.iter().map(point).collect();
         let (first, last) = (points[0], points[points.len() - 1]);
         for (x, y) in &points {
