@@ -4,10 +4,12 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::task::JoinSet;
 
 use crate::Error;
 use crate::shell::new_marker;
@@ -19,35 +21,43 @@ const PROCESSES: usize = 5;
 /// The length of the identifiers that Docker gives to containers.
 const CONTAINER_ID: usize = 64;
 
-/// Answers each line of input, so that the server does nothing in between. It
-/// ends by itself with the connection. `MARKER` ends every answer.
+/// Two samples at the start, so that a rate is known after one answer. Then one
+/// for each line of input, so that the server does nothing in between. It ends
+/// by itself with the connection. `MARKER` ends every answer.
+///
+/// Reading all processes takes most of the time, so not every sample has them.
 const SCRIPT: &str = r#"export LC_ALL=C
-if [ -r /proc/stat ] && [ -r /proc/meminfo ]; then
-    echo; echo MARKER; getconf PAGESIZE 2>/dev/null; echo MARKER
-else
-    echo; echo MARKER; echo unknown; echo MARKER; exit
-fi
-while read -r what ids; do
-    case $what in
-    sample)
-        echo @cpu; grep '^cpu' /proc/stat
+sample() {
+    echo @cpu; grep '^cpu' /proc/stat
+    if [ "$1" = full ]; then
         echo @processes
         sed -n -E 's/^([0-9]+) \((.*)\) . ([-0-9]+ ){10}([0-9]+ [0-9]+) ([-0-9]+ ){6}([0-9]+) [0-9]+ ([-0-9]+) .*/\1 \4 \6 \7 \2/p' /proc/[0-9]*/stat
-        echo @memory; cat /proc/meminfo
-        echo @time; cat /proc/uptime
-        echo @network; cat /proc/net/dev
-        echo @devices; ls -d /sys/class/net/*/device
         echo @disks; df -kPlT || df -kPT || df -kP
-        ;;
-    containers)
-        echo @groups
-        for id in $ids; do echo "=$id"; cat "/proc/$id/cgroup"; done
-        echo @names; timeout 3 docker ps --no-trunc --format '{{.ID}} {{.Names}}'
-        ;;
-    esac </dev/null 2>/dev/null
+    fi
+    echo @memory; cat /proc/meminfo
+    echo @time; cat /proc/uptime
+    echo @network; cat /proc/net/dev
+    echo @devices; ls -d /sys/class/net/*/device
+    shift
+    echo @groups
+    for id in "$@"; do echo "=$id"; cat "/proc/$id/cgroup"; done
     echo; echo MARKER
+}
+echo; echo MARKER
+if ! [ -r /proc/stat ] || ! [ -r /proc/meminfo ]; then
+    echo @unknown; echo MARKER; exit
+fi
+echo @page; getconf PAGESIZE 2>/dev/null
+sample full </dev/null 2>/dev/null
+sleep 0.3 2>/dev/null || sleep 1
+sample full </dev/null 2>/dev/null
+while read -r what; do
+    sample $what </dev/null 2>/dev/null
 done
 "#;
+
+/// Can take long, so it runs apart from the script.
+const LIST_CONTAINERS: &str = "docker ps --no-trunc --format '{{.ID}} {{.Names}}'";
 
 /// Shares are between 0 and 1.
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +113,9 @@ pub struct Process {
 /// Identifiers are used again, but not with the same start time.
 type ProcessId = (u32, u64);
 
+/// The names of containers by identifier, also of those without a known name.
+type ContainerNames = Arc<Mutex<HashMap<String, Option<String>>>>;
+
 /// Counters that only ever grow, so that a rate needs two of them.
 #[derive(Debug, Default)]
 struct Counters {
@@ -113,6 +126,12 @@ struct Counters {
     time: f64,
     /// Bytes received and sent, by network interface.
     network: HashMap<String, (u64, u64)>,
+}
+
+/// The ticks of each process, and of all cores at the same time.
+#[derive(Debug, Default)]
+struct ProcessTicks {
+    total: u64,
     processes: HashMap<ProcessId, u64>,
 }
 
@@ -125,8 +144,19 @@ pub struct ResourceMonitor {
     marker: String,
     page_size: u64,
     last: Counters,
-    /// The containers of the busiest processes, also when there is none.
+    last_processes: ProcessTicks,
+    /// Whether an answer is on its way without having been asked for.
+    is_coming: bool,
+    /// Whether the next sample should have the processes and disks.
+    is_full: bool,
+    disks: Vec<Disk>,
+    busiest: Vec<(ProcessId, Process)>,
+    /// The identifiers of the containers that the busiest processes run in.
     containers: HashMap<ProcessId, Option<String>>,
+    names: ContainerNames,
+    /// Finds names. Stopped when this is dropped.
+    search: JoinSet<()>,
+    ssh: Vec<OsString>,
     /// Ended when this is dropped.
     _ssh: Child,
 }
@@ -151,40 +181,66 @@ impl ResourceMonitor {
             marker: new_marker(),
             page_size: 4096,
             last: Counters::default(),
+            last_processes: ProcessTicks::default(),
+            is_coming: true,
+            is_full: false,
+            disks: Vec::new(),
+            busiest: Vec::new(),
             containers: HashMap::new(),
+            names: ContainerNames::default(),
+            search: JoinSet::new(),
+            ssh: ssh.to_vec(),
             _ssh: child,
         };
         let script = SCRIPT.replace("MARKER", &this.marker);
         // Startup files of the user's shell may print something first.
         this.ask(&script).await?;
-        let system = this.answer().await?;
-        if system.trim() == "unknown" {
+        let first = this.answer().await?;
+        if first.trim() == "@unknown" {
             return Err(Error::NotLinux {
                 host: this.host.clone(),
             });
         }
-        if let Ok(size) = system.trim().parse() {
+        let page_size = section(&first, "page").next();
+        if let Some(size) = page_size.and_then(|size| size.trim().parse().ok()) {
             this.page_size = size;
         }
-        let first = this.ask("sample\n").await?;
-        this.last = read(&first, this.page_size)
-            .ok_or_else(|| this.unreadable())?
-            .0;
+        this.last = read(&first).ok_or_else(|| this.unreadable())?.0;
+        this.update_processes(&first);
         Ok(this)
     }
 
-    /// The use since the last call, or since the start. Do not call this again
-    /// after a failure, or if the future was dropped.
+    /// The use since the last call, or a first impression right after the start.
+    /// Processes and disks are only updated every other time. Do not call this
+    /// again after a failure, or if the future was dropped.
     pub async fn sample(&mut self) -> Result<Resources, Error> {
-        let answer = self.ask("sample\n").await?;
-        let (now, mut resources, found) =
-            read(&answer, self.page_size).ok_or_else(|| self.unreadable())?;
+        let unknown: Vec<ProcessId> = self
+            .busiest
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !self.containers.contains_key(id))
+            .collect();
+        let answer = if std::mem::take(&mut self.is_coming) {
+            self.answer().await?
+        } else {
+            let mut question = if self.is_full { "full" } else { "quick" }.to_owned();
+            self.is_full = !self.is_full;
+            for (number, _) in &unknown {
+                question.push_str(&format!(" {number}"));
+            }
+            question.push('\n');
+            let answer = self.ask(&question).await?;
+            let mut found = read_groups(&answer);
+            for id in unknown {
+                self.containers.insert(id, found.remove(&id.0));
+            }
+            answer
+        };
+        let (now, mut resources) = read(&answer).ok_or_else(|| self.unreadable())?;
         let last = std::mem::replace(&mut self.last, now);
         let now = &self.last;
 
-        let ticks = now.total.saturating_sub(last.total).max(1) as f64;
-        let share = |ticks_used: u64| (ticks_used as f64 / ticks).min(1.0);
-        resources.cpu = share(now.busy.saturating_sub(last.busy));
+        resources.cpu = share(now.busy, last.busy, now.total, last.total);
         let seconds = (now.time - last.time).max(0.01);
         for (name, (received, sent)) in &now.network {
             // One that is new may have counted for long.
@@ -194,49 +250,84 @@ impl ResourceMonitor {
             }
         }
 
-        let mut busiest: Vec<_> = found
-            .into_iter()
-            .map(|(id, process)| {
-                let before = last.processes.get(&id).copied().unwrap_or(0);
-                (now.processes[&id].saturating_sub(before), id, process)
-            })
-            .collect();
-        busiest.sort_by_key(|(ticks, _, process)| std::cmp::Reverse((*ticks, process.memory)));
-        busiest.truncate(PROCESSES);
-        let ids: Vec<_> = busiest.iter().map(|(_, id, _)| *id).collect();
-        let with_share = |(ticks_used, _, process)| Process {
-            cpu: share(ticks_used),
-            ..process
+        self.update_processes(&answer);
+        self.find_names();
+        resources.disks.clone_from(&self.disks);
+        let names = self.names.lock().expect("no thread panics with it");
+        let with_container = |(id, process): &(ProcessId, Process)| {
+            let container = self.containers.get(id).and_then(Option::as_ref);
+            Process {
+                container: container.and_then(|id| names.get(id).cloned().flatten()),
+                ..process.clone()
+            }
         };
-        resources.processes = busiest.into_iter().map(with_share).collect();
-
-        self.find_containers(&ids).await?;
-        for (id, process) in ids.iter().zip(&mut resources.processes) {
-            process.container = self.containers.get(id).cloned().flatten();
-        }
+        resources.processes = self.busiest.iter().map(with_container).collect();
         Ok(resources)
     }
 
-    /// Asks only about processes that were not among the busiest before.
-    async fn find_containers(&mut self, ids: &[ProcessId]) -> Result<(), Error> {
-        let running = &self.last.processes;
-        self.containers.retain(|id, _| running.contains_key(id));
-        let new: Vec<_> = ids
-            .iter()
-            .filter(|id| !self.containers.contains_key(id))
+    /// Finds the busiest processes, if the answer has any.
+    fn update_processes(&mut self, answer: &str) {
+        let mut found: Vec<_> = section(answer, "processes")
+            .filter_map(|line| read_process(line, self.page_size))
             .collect();
-        if new.is_empty() {
-            return Ok(());
+        if found.is_empty() {
+            return;
         }
-        let numbers: Vec<_> = new.iter().map(|(number, _)| number.to_string()).collect();
-        let answer = self
-            .ask(&format!("containers {}\n", numbers.join(" ")))
-            .await?;
-        let mut found = read_containers(&answer);
-        for id in new {
-            self.containers.insert(*id, found.remove(&id.0));
+        self.disks = read_disks(answer);
+        let now = ProcessTicks {
+            total: self.last.total,
+            processes: found.iter().map(|(id, ticks, _)| (*id, *ticks)).collect(),
+        };
+        let last = std::mem::replace(&mut self.last_processes, now);
+        for (id, ticks, process) in &mut found {
+            let before = last.processes.get(id).copied().unwrap_or(0);
+            process.cpu = share(*ticks, before, self.last.total, last.total);
         }
-        Ok(())
+        found.sort_by(|(_, _, a), (_, _, b)| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
+        found.truncate(PROCESSES);
+        self.busiest = found.into_iter().map(|(id, _, p)| (id, p)).collect();
+        let running = &self.last_processes.processes;
+        self.containers.retain(|id, _| running.contains_key(id));
+    }
+
+    /// Starts to look for names of containers that are new. They are used once
+    /// they are there, because Docker can take long to answer.
+    fn find_names(&mut self) {
+        while self.search.try_join_next().is_some() {}
+        let names = self.names.lock().expect("no thread panics with it");
+        let new: Vec<String> = self
+            .containers
+            .values()
+            .flatten()
+            .filter(|id| !names.contains_key(*id))
+            .cloned()
+            .collect();
+        drop(names);
+        if new.is_empty() || !self.search.is_empty() {
+            return;
+        }
+        let mut command = Command::new("ssh");
+        command
+            .args(&self.ssh)
+            .arg(LIST_CONTAINERS)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let names = self.names.clone();
+        self.search.spawn(async move {
+            let output = tokio::time::timeout(TIMEOUT, command.output()).await;
+            let output = output.ok().and_then(Result::ok);
+            let output = output.map(|output| output.stdout).unwrap_or_default();
+            let output = String::from_utf8_lossy(&output);
+            let mut names = names.lock().expect("no thread panics with it");
+            for (id, name) in output.lines().filter_map(|line| line.split_once(' ')) {
+                names.insert(id.to_owned(), Some(name.to_owned()));
+            }
+            // Not asked for again.
+            for id in new {
+                names.entry(id).or_insert(None);
+            }
+        });
     }
 
     /// Sends a line, or the script, and returns what comes before the marker.
@@ -281,6 +372,12 @@ impl ResourceMonitor {
     }
 }
 
+/// The part of all ticks that was used between two samples.
+fn share(used: u64, used_before: u64, total: u64, total_before: u64) -> f64 {
+    let total = total.saturating_sub(total_before).max(1) as f64;
+    (used.saturating_sub(used_before) as f64 / total).min(1.0)
+}
+
 /// The lines of an answer below `@name`.
 fn section<'a>(answer: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
     let is_start = move |line: &&str| line.strip_prefix('@') != Some(name);
@@ -291,10 +388,9 @@ fn section<'a>(answer: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
         .take_while(|line| !line.starts_with('@'))
 }
 
-/// Splits an answer into counters, what is known without the ones before, and
-/// all processes. `None` if something essential is missing.
-#[allow(clippy::type_complexity)]
-fn read(answer: &str, page_size: u64) -> Option<(Counters, Resources, Vec<(ProcessId, Process)>)> {
+/// Splits an answer into counters, and what is known without the ones before.
+/// `None` if something essential is missing.
+fn read(answer: &str) -> Option<(Counters, Resources)> {
     let mut counters = Counters::default();
     let mut cpu = section(answer, "cpu");
     // User, nice, system, idle, waiting for a disk, two kinds of interrupts, and
@@ -311,25 +407,18 @@ fn read(answer: &str, page_size: u64) -> Option<(Counters, Resources, Vec<(Proce
         .ok()?;
     counters.network = read_network(answer);
 
-    let mut processes = Vec::new();
-    for line in section(answer, "processes") {
-        if let Some((id, ticks, process)) = read_process(line, page_size) {
-            counters.processes.insert(id, ticks);
-            processes.push((id, process));
-        }
-    }
     let (memory, swap) = read_memory(answer)?;
     let resources = Resources {
         cpu: 0.0,
         cores,
         memory,
         swap,
-        disks: read_disks(answer),
+        disks: Vec::new(),
         received: 0.0,
         sent: 0.0,
         processes: Vec::new(),
     };
-    Some((counters, resources, processes))
+    Some((counters, resources))
 }
 
 fn numbers(text: &str) -> impl Iterator<Item = u64> {
@@ -459,23 +548,17 @@ fn read_disks(answer: &str) -> Vec<Disk> {
     disks
 }
 
-/// The names of the containers that processes run in.
-fn read_containers(answer: &str) -> HashMap<u32, String> {
-    let names: HashMap<&str, &str> = section(answer, "names")
-        .filter_map(|line| line.split_once(' '))
-        .collect();
+/// The identifiers of the containers that processes run in.
+fn read_groups(answer: &str) -> HashMap<u32, String> {
     let mut found = HashMap::new();
     let mut process = None;
     for line in section(answer, "groups") {
         if let Some(id) = line.strip_prefix('=') {
             process = id.parse().ok();
         } else if let Some(process) = process {
-            let ids = line.split(|c: char| !c.is_ascii_hexdigit());
-            let mut names = ids
-                .filter(|id| id.len() == CONTAINER_ID)
-                .filter_map(|id| names.get(id));
-            if let Some(name) = names.next() {
-                found.insert(process, (*name).to_owned());
+            let mut ids = line.split(|c: char| !c.is_ascii_hexdigit());
+            if let Some(id) = ids.find(|id| id.len() == CONTAINER_ID) {
+                found.insert(process, id.to_owned());
             }
         }
     }
@@ -524,7 +607,11 @@ tank           zfs              100    50        50      50% /tank
 
     #[test]
     fn reads_an_answer() {
-        let (counters, resources, processes) = read(ANSWER, 4096).unwrap();
+        let (counters, resources) = read(ANSWER).unwrap();
+        let processes: Vec<_> = section(ANSWER, "processes")
+            .map(|line| read_process(line, 4096).unwrap())
+            .collect();
+        let disks = read_disks(ANSWER);
         assert_eq!((counters.busy, counters.total), (150, 1000));
         assert_eq!(resources.cores, 2);
         assert_eq!(counters.time, 123.45);
@@ -534,13 +621,13 @@ tank           zfs              100    50        50      50% /tank
             counters.network,
             HashMap::from([("eth0".into(), (1000, 2000))])
         );
-        assert_eq!(processes[0].1.memory, 3 * 4096);
-        assert_eq!(processes[1].1.name, "a (b) c");
-        assert_eq!(counters.processes[&(42, 900)], 120);
-        let folders: Vec<_> = resources.disks.iter().map(|d| d.folder.as_str()).collect();
+        assert_eq!(processes[0].2.memory, 3 * 4096);
+        assert_eq!(processes[1].2.name, "a (b) c");
+        assert_eq!((processes[1].0, processes[1].1), ((42, 900), 120));
+        let folders: Vec<_> = disks.iter().map(|d| d.folder.as_str()).collect();
         assert_eq!(folders, ["/", "/tank", "/srv/my files"]);
         // As df counts, without the space that is reserved.
-        assert!((resources.disks[0].space.share() - 60.0 / 90.0).abs() < 0.001);
+        assert!((disks[0].space.share() - 60.0 / 90.0).abs() < 0.001);
     }
 
     #[test]
@@ -553,8 +640,8 @@ tank           zfs              100    50        50      50% /tank
 
     #[test]
     fn an_incomplete_answer_is_refused() {
-        assert!(read("", 4096).is_none());
-        assert!(read(&ANSWER.replace("MemTotal", "Other"), 4096).is_none());
+        assert!(read("").is_none());
+        assert!(read(&ANSWER.replace("MemTotal", "Other")).is_none());
     }
 
     #[test]
@@ -562,11 +649,8 @@ tank           zfs              100    50        50      50% /tank
         let (a, b) = ("a1".repeat(32), "b2".repeat(32));
         let answer = format!(
             "@groups\n=7\n0::/system.slice/docker-{a}.scope\n=8\n0::/user.slice\n\
-             =9\n12:pids:/docker/{b}\n1:cpu:/docker/{b}\n=10\n0::/kube/{}\n\
-             @names\n{a} shop-web\n{b} shop-db\n\n",
-            "c3".repeat(32)
+             =9\n12:pids:/docker/{b}\n1:cpu:/docker/{b}\n\n"
         );
-        let expected = HashMap::from([(7, "shop-web".to_owned()), (9, "shop-db".to_owned())]);
-        assert_eq!(read_containers(&answer), expected);
+        assert_eq!(read_groups(&answer), HashMap::from([(7, a), (9, b)]));
     }
 }

@@ -14,9 +14,7 @@ use tokio::sync::Notify;
 use crate::location::{Context, Login};
 use crate::pane::describe;
 
-const INTERVAL: Duration = Duration::from_secs(2);
-/// The first numbers compare this little time, to be there soon.
-const FIRST_INTERVAL: Duration = Duration::from_millis(500);
+const INTERVAL: Duration = Duration::from_secs(1);
 /// How much time the graphs show.
 const HISTORY: Duration = Duration::from_secs(120);
 /// Values further apart are not joined, such as when the tab was hidden.
@@ -43,6 +41,8 @@ pub struct ResourcesView {
     network: GraphCard,
     tiles: gtk::Box,
     processes: gtk::Box,
+    /// What the cards show now.
+    shown: RefCell<Option<Resources>>,
     has_failed: Cell<bool>,
     task: RefCell<Option<glib::JoinHandle<()>>>,
 }
@@ -131,6 +131,7 @@ impl ResourcesView {
             network,
             tiles,
             processes,
+            shown: RefCell::default(),
             has_failed: Cell::new(false),
             task: RefCell::default(),
         });
@@ -171,7 +172,6 @@ impl ResourcesView {
                     return;
                 }
             };
-            glib::timeout_future(FIRST_INTERVAL).await;
             loop {
                 while weak.upgrade().is_some_and(|this| !this.widget.is_mapped()) {
                     shown.notified().await;
@@ -204,6 +204,24 @@ impl ResourcesView {
         let detail = format!("↓ {}  ↑ {}", short_size(received), short_size(sent));
         self.network.add(received + sent, &detail);
 
+        let last = self.shown.replace(Some(resources.clone()));
+        let is_new = |changed: fn(&Resources, &Resources) -> bool| {
+            last.as_ref().is_none_or(|last| changed(last, resources))
+        };
+        // Otherwise kept, so that tooltips stay open.
+        if is_new(|a, b| (&a.disks, a.swap) != (&b.disks, b.swap)) {
+            self.show_tiles(resources);
+        }
+        if is_new(|a, b| a.processes != b.processes) {
+            remove_children(&self.processes);
+            for process in &resources.processes {
+                self.processes.append(&process_row(process));
+            }
+        }
+        self.widget.set_visible_child_name(CARDS);
+    }
+
+    fn show_tiles(&self, resources: &Resources) {
         remove_children(&self.tiles);
         let disks = TILES - usize::from(resources.swap.is_some());
         let all = (resources.disks.len() > disks).then(|| list_disks(&resources.disks));
@@ -216,12 +234,6 @@ impl ResourcesView {
             // Full swap is common, and not a problem by itself.
             self.tiles.append(&tile("Swap", swap, false));
         }
-
-        remove_children(&self.processes);
-        for process in &resources.processes {
-            self.processes.append(&process_row(process));
-        }
-        self.widget.set_visible_child_name(CARDS);
     }
 }
 
@@ -511,11 +523,13 @@ fn speed(bytes: f64) -> String {
 /// Never in single bytes, which would take more space and mean less.
 fn short_size(bytes: f64) -> String {
     let (unit, name) = match bytes {
-        ..999_950.0 => (1e3, "kB"),
-        ..999_950_000.0 => (1e6, "MB"),
+        ..999_500.0 => (1e3, "kB"),
+        ..999_500_000.0 => (1e6, "MB"),
         _ => (1e9, "GB"),
     };
-    format!("{:.1} {name}", bytes / unit)
+    let value = bytes / unit;
+    let decimals = usize::from(value < 9.95);
+    format!("{value:.decimals$} {name}")
 }
 
 #[cfg(test)]
@@ -526,8 +540,9 @@ mod tests {
     fn sizes_are_short() {
         assert_eq!(short_size(0.0), "0.0 kB");
         assert_eq!(short_size(903.0), "0.9 kB");
-        assert_eq!(short_size(999_949.0), "999.9 kB");
-        assert_eq!(short_size(999_960.0), "1.0 MB");
+        assert_eq!(short_size(9_960.0), "10 kB");
+        assert_eq!(short_size(999_499.0), "999 kB");
+        assert_eq!(short_size(999_500.0), "1.0 MB");
         assert_eq!(short_size(2.5e9), "2.5 GB");
     }
 }
