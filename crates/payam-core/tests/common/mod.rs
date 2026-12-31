@@ -19,6 +19,7 @@ pub struct TestServer {
 }
 
 impl TestServer {
+    #[allow(dead_code)]
     pub fn start() -> Self {
         Self::start_with("Subsystem sftp internal-sftp")
     }

@@ -30,6 +30,19 @@ pub enum Error {
     #[error("{host} does not seem to run Linux, so its resources cannot be shown")]
     NotLinux { host: String },
 
+    /// `reason` is what Docker reported.
+    #[error("Docker on {host} reported a problem: {reason}")]
+    Docker { host: String, reason: String },
+
+    #[error("could not use Docker on {host}: {reason}")]
+    DockerNotRun { host: String, reason: String },
+
+    #[error("{host} does not seem to have Docker")]
+    NoDocker { host: String },
+
+    #[error("your user on {host} is not allowed to use Docker")]
+    DockerNotAllowed { host: String },
+
     #[error("could not list {}", path.display())]
     List {
         path: PathBuf,

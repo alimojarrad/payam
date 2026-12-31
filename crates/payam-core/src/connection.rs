@@ -11,7 +11,9 @@ use tokio::process::Command;
 
 use crate::prompt::{Password, PromptServer, SavedPassword};
 use crate::shell::Shell;
-use crate::{Error, PromptHandler, ResourceMonitor, SftpSession};
+use crate::{
+    Container, ContainerAction, Error, PromptHandler, ResourceMonitor, SftpSession, docker,
+};
 
 /// If Payam is killed, the login closes by itself after this many idle seconds.
 const ORPHAN_TIMEOUT_SECS: u32 = 15;
@@ -200,6 +202,27 @@ impl Connection {
         ResourceMonitor::start(&self.host, &self.shell_args()).await
     }
 
+    /// Whether the server has the `docker` program. The user may still not be
+    /// allowed to use it.
+    pub async fn has_docker(&self) -> bool {
+        docker::is_installed(&self.host, &self.shell_args()).await
+    }
+
+    /// All Docker containers on the server, also the stopped ones.
+    pub async fn containers(&self) -> Result<Vec<Container>, Error> {
+        docker::list(&self.host, &self.shell_args()).await
+    }
+
+    /// Returns when it is done, which takes a while for programs that are slow
+    /// to stop.
+    pub async fn change_container(
+        &self,
+        container: &Container,
+        action: ContainerAction,
+    ) -> Result<(), Error> {
+        docker::change(&self.host, &self.shell_args(), container, action).await
+    }
+
     /// Arguments for `ssh` to run a command, up to and including the host.
     fn shell_args(&self) -> Vec<OsString> {
         let mut ssh = self.shared_ssh();
@@ -210,11 +233,31 @@ impl Connection {
     /// The program and arguments that show a shell on the server, over the open
     /// login. Has to run in a terminal.
     pub fn terminal_command(&self) -> Vec<OsString> {
+        self.in_terminal(None)
+    }
+
+    /// Like [`Self::terminal_command`], but inside a container.
+    pub fn container_shell_command(&self, container: &Container) -> Vec<OsString> {
+        self.in_terminal(Some(&docker::shell_command(container)))
+    }
+
+    /// Like [`Self::terminal_command`], but shows the latest output of a
+    /// container and then what is new, until the container stops.
+    pub fn container_logs_command(&self, container: &Container) -> Vec<OsString> {
+        self.in_terminal(Some(&docker::logs_command(container)))
+    }
+
+    fn in_terminal(&self, remote_command: Option<&str>) -> Vec<OsString> {
         let mut command = self.any_ssh();
         only_shared(&mut command);
+        if remote_command.is_some() {
+            // ssh refuses to run two commands.
+            command.args(["-o", "RemoteCommand=none"]);
+        }
         command
             .args(["-o", "RequestTTY=force", "--"])
-            .arg(&self.host);
+            .arg(&self.host)
+            .args(remote_command);
         let program = command.get_program().to_owned();
         let args = command.get_args().map(ToOwned::to_owned);
         std::iter::once(program).chain(args).collect()

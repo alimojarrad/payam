@@ -6,6 +6,7 @@
 
 mod changes;
 mod connection;
+mod docker;
 mod error;
 mod hosts;
 mod listing;
@@ -19,6 +20,7 @@ mod striped;
 mod transfer;
 
 pub use connection::{ConnectOptions, Connection, DEFAULT_CONNECT_TIMEOUT};
+pub use docker::{Container, ContainerAction, ContainerState};
 pub use error::Error;
 pub use hosts::{HostSettings, configured_hosts, read_host, remove_host, save_host};
 pub use listing::{Entry, FileKind, SftpSession};

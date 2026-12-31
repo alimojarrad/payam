@@ -1,6 +1,8 @@
-//! Terminals on servers, and how busy those are, as tabs below the panes.
+//! Terminals on servers, how busy those are, and their containers, as tabs below
+//! the panes.
 
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::rc::Rc;
@@ -9,9 +11,11 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
+use payam_core::{Container, Error};
 
 use vte::prelude::*;
 
+use crate::containers::ContainersView;
 use crate::location::{Context, Login};
 use crate::pane::describe;
 use crate::resources::ResourcesView;
@@ -30,7 +34,95 @@ struct Tab {
     /// Keeps the login open, also after the pane was disconnected.
     login: Arc<Login>,
     /// `None` for terminals.
-    resources: Option<Rc<ResourcesView>>,
+    panel: Option<Panel>,
+}
+
+/// What runs in a terminal.
+#[derive(Clone)]
+pub enum Program {
+    Shell,
+    ContainerShell(Container),
+    ContainerLogs(Container),
+}
+
+impl Program {
+    fn command(&self, login: &Login) -> Vec<OsString> {
+        let connection = login.connection();
+        match self {
+            Self::Shell => connection.terminal_command(),
+            Self::ContainerShell(container) => connection.container_shell_command(container),
+            Self::ContainerLogs(container) => connection.container_logs_command(container),
+        }
+    }
+
+    fn title(&self, host: &str) -> String {
+        match self {
+            Self::Shell => host.to_owned(),
+            Self::ContainerShell(container) => format!("Shell in {}", container.name),
+            Self::ContainerLogs(container) => format!("Logs of {}", container.name),
+        }
+    }
+
+    /// Why the terminal does nothing anymore.
+    fn end(&self, status: ExitStatus) -> &'static str {
+        match self {
+            _ if status.code() == Some(SSH_FAILED) => "The connection has ended.",
+            Self::Shell => "The connection has ended.",
+            Self::ContainerShell(_) => "The shell has ended.",
+            Self::ContainerLogs(_) => "The logs have ended.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelKind {
+    Resources,
+    Containers,
+}
+
+/// A tab about a server that is not a terminal.
+#[derive(Clone)]
+enum Panel {
+    Resources(Rc<ResourcesView>),
+    Containers(Rc<ContainersView>),
+}
+
+impl Panel {
+    fn kind(&self) -> PanelKind {
+        match self {
+            Self::Resources(_) => PanelKind::Resources,
+            Self::Containers(_) => PanelKind::Containers,
+        }
+    }
+
+    fn widget(&self) -> &gtk::Widget {
+        match self {
+            Self::Resources(view) => view.widget.upcast_ref(),
+            Self::Containers(view) => view.widget.upcast_ref(),
+        }
+    }
+
+    /// Pressed to connect again after a failure.
+    fn retry(&self) -> &gtk::Button {
+        match self {
+            Self::Resources(view) => &view.retry,
+            Self::Containers(view) => &view.retry,
+        }
+    }
+
+    fn has_failed(&self) -> bool {
+        match self {
+            Self::Resources(view) => view.has_failed(),
+            Self::Containers(view) => view.has_failed(),
+        }
+    }
+
+    fn fail(&self, error: &Error) {
+        match self {
+            Self::Resources(view) => view.fail(error),
+            Self::Containers(view) => view.fail(error),
+        }
+    }
 }
 
 pub struct Terminals {
@@ -89,8 +181,8 @@ impl Terminals {
         }
     }
 
-    /// Starts a shell on the server, over the open login.
-    pub fn open(self: &Rc<Self>, login: Arc<Login>) {
+    /// Starts a program on the server, over the open login.
+    pub fn open(self: &Rc<Self>, login: Arc<Login>, program: Program) {
         let terminal = vte::Terminal::builder()
             .scrollback_lines(SCROLLBACK_LINES as u32)
             .scroll_on_keystroke(true)
@@ -107,25 +199,29 @@ impl Terminals {
             .build();
 
         let host = login.host().to_owned();
-        let command = login.connection().terminal_command();
+        let command = program.command(&login);
         let page = self.view.append(&scroller);
-        page.set_title(&host);
+        page.set_title(&program.title(&host));
+        page.set_tooltip(&glib::markup_escape_text(&host));
         self.tabs.borrow_mut().push(Tab {
             page: page.clone(),
             login,
-            resources: None,
+            panel: None,
         });
         self.widget.set_visible(true);
         self.view.set_selected_page(&page);
         terminal.grab_focus();
 
-        let weak = page.downgrade();
-        terminal.connect_window_title_changed(move |terminal| {
-            if let Some(page) = weak.upgrade() {
-                let title = terminal.window_title().filter(|title| !title.is_empty());
-                page.set_title(title.as_deref().unwrap_or(&host));
-            }
-        });
+        // The name of the container says more than what its shell calls itself.
+        if matches!(program, Program::Shell) {
+            let weak = page.downgrade();
+            terminal.connect_window_title_changed(move |terminal| {
+                if let Some(page) = weak.upgrade() {
+                    let title = terminal.window_title().filter(|title| !title.is_empty());
+                    page.set_title(title.as_deref().unwrap_or(&host));
+                }
+            });
+        }
 
         let started = Instant::now();
         let (view, weak) = (self.view.downgrade(), page.downgrade());
@@ -134,7 +230,10 @@ impl Terminals {
             let (Some(view), Some(page)) = (view.upgrade(), weak.upgrade()) else {
                 return;
             };
-            if ended_normally(ExitStatus::from_raw(status), started.elapsed()) {
+            let status = ExitStatus::from_raw(status);
+            // Logs also end when the container stops, but are still of use.
+            let is_shell = !matches!(program, Program::ContainerLogs(_));
+            if is_shell && ended_normally(status, started.elapsed()) {
                 // Not while the terminal is still busy with this signal.
                 glib::idle_add_local_once(move || {
                     if view.page_position(&page) >= 0 {
@@ -143,9 +242,9 @@ impl Terminals {
                 });
             } else {
                 // Leaves the reason on screen, which ssh wrote there.
-                show_end(terminal, &page, "The connection has ended.");
+                show_end(terminal, &page, program.end(status));
                 if let Some(this) = this.upgrade() {
-                    this.offer_to_reconnect(terminal, &page);
+                    this.offer_to_reconnect(terminal, &page, &program);
                 }
             }
         });
@@ -181,44 +280,75 @@ impl Terminals {
 }
 
 impl Terminals {
-    /// Shows how busy a server is. Each one needs only one such tab.
+    /// Shows how busy a server is.
     pub fn open_resources(self: &Rc<Self>, login: Arc<Login>) {
+        self.open_panel(login, PanelKind::Resources);
+    }
+
+    /// Shows the Docker containers of a server.
+    pub fn open_containers(self: &Rc<Self>, login: Arc<Login>) {
+        self.open_panel(login, PanelKind::Containers);
+    }
+
+    /// Each server needs only one tab of each kind.
+    fn open_panel(self: &Rc<Self>, login: Arc<Login>, kind: PanelKind) {
         let open = self.tabs.borrow().iter().find_map(|tab| {
-            let view = tab.resources.clone()?;
-            (tab.login.host() == login.host()).then(|| (tab.page.clone(), view))
+            let panel = tab.panel.clone().filter(|panel| panel.kind() == kind)?;
+            (tab.login.host() == login.host()).then(|| (tab.page.clone(), panel))
         });
         match open {
-            Some((page, view)) if view.has_failed() => self.replace_resources(&page, login),
-            Some((page, _)) => self.view.set_selected_page(&page),
-            None => self.add_resources(login),
+            Some((page, panel)) if panel.has_failed() => self.replace_panel(&page, login, kind),
+            Some((page, panel)) => {
+                self.view.set_selected_page(&page);
+                if let Panel::Containers(view) = panel {
+                    view.refresh();
+                }
+            }
+            None => self.add_panel(login, kind),
         }
     }
 
-    fn add_resources(self: &Rc<Self>, login: Arc<Login>) {
-        let view = ResourcesView::new(&self.context, &login);
-        let page = self.view.append(&view.widget);
-        page.set_title(&format!("Resources on {}", login.host()));
-        page.set_icon(Some(&gio::ThemedIcon::new("payam-resources-symbolic")));
+    fn add_panel(self: &Rc<Self>, login: Arc<Login>, kind: PanelKind) {
+        let (panel, name, icon) = match kind {
+            PanelKind::Resources => {
+                let view = ResourcesView::new(&self.context, &login);
+                let icon = "payam-resources-symbolic";
+                (Panel::Resources(view), "Resources", icon)
+            }
+            PanelKind::Containers => {
+                let (this, login) = (Rc::downgrade(self), login.clone());
+                let view = ContainersView::new(&self.context, login.clone(), move |program| {
+                    if let Some(this) = this.upgrade() {
+                        this.open(login.clone(), program);
+                    }
+                });
+                let icon = "payam-docker-symbolic";
+                (Panel::Containers(view), "Containers", icon)
+            }
+        };
+        let page = self.view.append(panel.widget());
+        page.set_title(&format!("{name} on {}", login.host()));
+        page.set_icon(Some(&gio::ThemedIcon::new(icon)));
         let (this, weak) = (Rc::downgrade(self), page.downgrade());
-        view.retry.connect_clicked(move |button| {
+        panel.retry().connect_clicked(move |button| {
             if let (Some(this), Some(page)) = (this.upgrade(), weak.upgrade()) {
                 button.set_sensitive(false);
-                glib::spawn_future_local(this.retry_resources(page));
+                glib::spawn_future_local(this.retry_panel(page));
             }
         });
         self.tabs.borrow_mut().push(Tab {
             page: page.clone(),
             login,
-            resources: Some(view),
+            panel: Some(panel),
         });
         self.widget.set_visible(true);
         self.view.set_selected_page(&page);
     }
 
     /// Puts a new tab in the place of one that has failed.
-    fn replace_resources(self: &Rc<Self>, page: &adw::TabPage, login: Arc<Login>) {
+    fn replace_panel(self: &Rc<Self>, page: &adw::TabPage, login: Arc<Login>, kind: PanelKind) {
         let position = self.view.page_position(page);
-        self.add_resources(login);
+        self.add_panel(login, kind);
         self.view.close_page(page);
         if let Some(new) = self.view.selected_page() {
             self.view.reorder_page(&new, position);
@@ -226,29 +356,41 @@ impl Terminals {
     }
 
     /// Logs in again if that is needed.
-    async fn retry_resources(self: Rc<Self>, page: adw::TabPage) {
+    async fn retry_panel(self: Rc<Self>, page: adw::TabPage) {
         let Some(host) = self.host_of(&page) else {
             return;
         };
         let opened = self.context.connect(&host, &self.widget).await;
         // The tab may have been closed in the meantime.
-        let view = self.tabs.borrow().iter().find_map(|tab| {
-            let view = tab.resources.clone()?;
-            (tab.page == page).then_some(view)
+        let panel = self.tabs.borrow().iter().find_map(|tab| {
+            let panel = tab.panel.clone()?;
+            (tab.page == page).then_some(panel)
         });
-        match (opened, view) {
-            (Ok((remote, _)), Some(_)) => self.replace_resources(&page, remote.login.clone()),
-            (Err(error), Some(view)) => view.fail(&error),
+        match (opened, panel) {
+            (Ok((remote, _)), Some(panel)) => {
+                self.replace_panel(&page, remote.login.clone(), panel.kind());
+            }
+            (Err(error), Some(panel)) => panel.fail(&error),
             (_, None) => {}
         }
     }
 
-    /// Starts a new shell when Enter is pressed in a terminal that has ended.
-    fn offer_to_reconnect(self: &Rc<Self>, terminal: &vte::Terminal, page: &adw::TabPage) {
-        terminal.feed(b"Press Enter to connect again.\r\n");
+    /// Starts the program again when Enter is pressed in a terminal that has
+    /// ended.
+    fn offer_to_reconnect(
+        self: &Rc<Self>,
+        terminal: &vte::Terminal,
+        page: &adw::TabPage,
+        program: &Program,
+    ) {
+        terminal.feed(match program {
+            Program::Shell => b"Press Enter to connect again.\r\n".as_slice(),
+            _ => b"Press Enter to try again.\r\n",
+        });
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let (this, page) = (Rc::downgrade(self), page.downgrade());
+        let program = program.clone();
         keys.connect_key_pressed(move |keys, key, _, _| {
             if !matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter) {
                 return glib::Propagation::Proceed;
@@ -258,11 +400,11 @@ impl Terminals {
                 (this.upgrade(), terminal, page.upgrade())
             {
                 // Pressing it again must not connect twice.
-                let keys = keys.clone();
+                let (keys, program) = (keys.clone(), program.clone());
                 glib::idle_add_local_once(move || {
                     if keys.widget().is_some() {
                         terminal.remove_controller(&keys);
-                        glib::spawn_future_local(this.reconnect(terminal, page));
+                        glib::spawn_future_local(this.reconnect(terminal, page, program));
                     }
                 });
             }
@@ -272,7 +414,12 @@ impl Terminals {
     }
 
     /// Replaces a tab that has ended with one on a login that works.
-    async fn reconnect(self: Rc<Self>, terminal: vte::Terminal, page: adw::TabPage) {
+    async fn reconnect(
+        self: Rc<Self>,
+        terminal: vte::Terminal,
+        page: adw::TabPage,
+        program: Program,
+    ) {
         let Some(host) = self.host_of(&page) else {
             return;
         };
@@ -285,7 +432,7 @@ impl Terminals {
         match opened {
             Ok((remote, _)) => {
                 let position = self.view.page_position(&page);
-                self.open(remote.login.clone());
+                self.open(remote.login.clone(), program);
                 self.view.close_page(&page);
                 if let Some(new) = self.view.selected_page() {
                     self.view.reorder_page(&new, position);
@@ -294,7 +441,7 @@ impl Terminals {
             Err(error) => {
                 let reason = describe(&error).replace('\n', "\r\n");
                 terminal.feed(format!("{reason}\r\n").as_bytes());
-                self.offer_to_reconnect(&terminal, &page);
+                self.offer_to_reconnect(&terminal, &page, &program);
             }
         }
     }

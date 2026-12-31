@@ -61,6 +61,12 @@ every second, or every five seconds while the tab is hidden or closed, until you
 disconnect. Processes in Docker
 containers show the container's name if you may use Docker on that server.
 
+F6 lists the Docker containers of a server, if it has Docker. You can start, stop,
+restart and delete them, follow their logs and open a shell inside. Deleting asks
+first, and keeps the image and named volumes. The list is updated after each
+action, when you return to the tab and with F5. The user you log in as must be
+allowed to run `docker` without `sudo`.
+
 The command-line tool works without a window:
 
 ```

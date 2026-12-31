@@ -11,7 +11,7 @@ use tokio::runtime::Handle;
 use crate::location::{Context, Location};
 use crate::pane::{Dropped, Pane};
 use crate::prompts::choose;
-use crate::terminals::Terminals;
+use crate::terminals::{Program, Terminals};
 use crate::transfers::{Request, Transfers};
 
 struct Window {
@@ -125,7 +125,7 @@ impl Window {
             pane.terminal.connect_clicked(move |_| {
                 let place = from.upgrade().and_then(|pane| pane.place());
                 if let (Some(this), Some((Location::Remote(remote), _))) = (weak.upgrade(), place) {
-                    this.terminals.open(remote.login.clone());
+                    this.terminals.open(remote.login.clone(), Program::Shell);
                 }
             });
             let (weak, from) = (Rc::downgrade(&this), Rc::downgrade(pane));
@@ -133,6 +133,13 @@ impl Window {
                 let place = from.upgrade().and_then(|pane| pane.place());
                 if let (Some(this), Some((Location::Remote(remote), _))) = (weak.upgrade(), place) {
                     this.terminals.open_resources(remote.login.clone());
+                }
+            });
+            let (weak, from) = (Rc::downgrade(&this), Rc::downgrade(pane));
+            pane.docker.connect_clicked(move |_| {
+                let place = from.upgrade().and_then(|pane| pane.place());
+                if let (Some(this), Some((Location::Remote(remote), _))) = (weak.upgrade(), place) {
+                    this.terminals.open_containers(remote.login.clone());
                 }
             });
         }
