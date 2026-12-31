@@ -46,3 +46,8 @@ progressbar.resource-bar > trough > progress {
 progressbar.almost-full > trough > progress {
   background-color: @warning_color;
 }
+
+/* Whether a container runs. */
+.container-dot {
+  font-size: 0.7em;
+}

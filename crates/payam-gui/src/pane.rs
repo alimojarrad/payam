@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use adw::prelude::*;
 use chrono::{DateTime, Local};
@@ -19,7 +20,7 @@ use payam_core::{Entry, Error, FileKind};
 pub use self::drag::Dropped;
 use self::hosts::Hosts;
 use self::search::{Search, simplify};
-use crate::location::{Context, Location};
+use crate::location::{Context, Location, Remote};
 
 const CHOOSE: &str = "choose";
 const CONNECTING: &str = "connecting";
@@ -47,6 +48,8 @@ pub struct Pane {
     pub terminal: gtk::Button,
     /// Pressed to show how busy the server is. Only shown for servers.
     pub resources: gtk::Button,
+    /// Only shown for servers that have Docker.
+    pub docker: gtk::Button,
     path: gtk::Entry,
     up: gtk::Button,
     /// Pressed to copy the selected file to the other pane.
@@ -101,6 +104,7 @@ impl Pane {
         let leave = icon_button("network-server-symbolic", "");
         let terminal = icon_button("utilities-terminal-symbolic", "Open Terminal (F4)");
         let resources = icon_button("payam-resources-symbolic", "System Resources (F7)");
+        let docker = icon_button("payam-docker-symbolic", "Docker Containers (F6)");
         let copy = icon_button(copy_icon, "Copy to the Other Pane (Ctrl+Enter)");
         let up = icon_button(
             "go-up-symbolic",
@@ -128,6 +132,7 @@ impl Pane {
             name.upcast_ref(),
             busy.upcast_ref(),
             menu.upcast_ref(),
+            docker.upcast_ref(),
             resources.upcast_ref(),
             terminal.upcast_ref(),
             leave.upcast_ref(),
@@ -163,6 +168,7 @@ impl Pane {
             leave,
             terminal,
             resources,
+            docker,
             path,
             up,
             copy,
@@ -230,6 +236,7 @@ impl Pane {
             ("<Alt>Up", this.up.upcast_ref()),
             ("F5", refresh.upcast_ref()),
             ("F4", this.terminal.upcast_ref()),
+            ("F6", this.docker.upcast_ref()),
             ("F7", this.resources.upcast_ref()),
             ("<Control>Return", this.copy.upcast_ref()),
             ("<Control>KP_Enter", this.copy.upcast_ref()),
@@ -342,6 +349,10 @@ impl Pane {
         let is_remote = matches!(location, Location::Remote(_));
         self.terminal.set_visible(is_remote);
         self.resources.set_visible(is_remote);
+        self.docker.set_visible(false);
+        if let Location::Remote(remote) = &location {
+            self.look_for_docker(remote);
+        }
         self.leave.set_icon_name(icon);
         self.leave.set_tooltip_text(Some(tooltip));
         self.path.set_text(&folder.to_string_lossy());
@@ -351,6 +362,26 @@ impl Pane {
         self.pages.set_visible_child_name(BROWSE);
         self.focus(&self.list);
         self.go_to(folder, None);
+    }
+
+    /// Shows the button for containers once it is known to be useful.
+    fn look_for_docker(self: &Rc<Self>, remote: &Arc<Remote>) {
+        let login = remote.login.clone();
+        let search = async move { login.connection().has_docker().await };
+        let search = self.context.in_background(search);
+        let (weak, remote) = (Rc::downgrade(self), Arc::downgrade(remote));
+        glib::spawn_future_local(async move {
+            let found = search.await;
+            let Some(this) = weak.upgrade() else { return };
+            // The pane may show something else by now.
+            let is_shown = matches!(
+                &*this.location.borrow(),
+                Some(Location::Remote(shown)) if Arc::as_ptr(shown) == remote.as_ptr()
+            );
+            if is_shown {
+                this.docker.set_visible(found);
+            }
+        });
     }
 
     pub fn connect_to(self: &Rc<Self>, host: &str) {
@@ -746,7 +777,7 @@ impl Pane {
     }
 }
 
-fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
+pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
     gtk::Button::builder()
         .icon_name(icon)
         .tooltip_text(tooltip)

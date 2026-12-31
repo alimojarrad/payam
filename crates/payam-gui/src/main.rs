@@ -1,3 +1,4 @@
+mod containers;
 mod folders;
 mod keyring;
 mod location;
