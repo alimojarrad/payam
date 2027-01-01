@@ -355,7 +355,8 @@ async fn a_lost_connection_interrupts_the_job_until_there_is_a_new_one() {
     assert!(!target.join("large.bin").exists());
 
     let connection = Connection::open("good", setup.server.options()).await;
-    setup.queue.resume_with(id, Arc::new(connection.unwrap()));
+    let direction = Direction::Download(Arc::new(connection.unwrap()));
+    setup.queue.resume_with(id, direction);
     let status = setup.succeed(id).await;
     assert!(status.bytes_transferred < status.bytes_total + 20 * MIB as u64);
     assert!(tree(&target) == tree(&source));
@@ -395,7 +396,8 @@ async fn files_finished_while_the_connection_broke_are_not_conflicts() {
         assert_eq!(status.failures, 0, "{:?}", setup.queue.failures(id));
         before = status.files_done;
         let connection = Connection::open("good", setup.server.options()).await;
-        setup.queue.resume_with(id, Arc::new(connection.unwrap()));
+        let direction = Direction::Upload(Arc::new(connection.unwrap()));
+        setup.queue.resume_with(id, direction);
     }
     setup.succeed(id).await;
     // Also no partial files.
@@ -490,4 +492,122 @@ async fn several_items_are_one_job() {
         assert_eq!(copied, fs::read(local.join(name)).unwrap());
     }
     assert!(tree(&remote.join("a")) == tree(&local.join("a")));
+}
+
+/// From the server of `setup` to another one.
+async fn between(setup: &Setup, other: &TestServer) -> Direction {
+    let to = Connection::open("good", other.options()).await.unwrap();
+    Direction::Between {
+        from: setup.connection.clone(),
+        to: Arc::new(to),
+    }
+}
+
+#[tokio::test]
+async fn copies_between_two_servers() {
+    let setup = Setup::new().await;
+    let other = TestServer::start();
+    let (source, target) = (setup.server.folder().join("a"), other.folder().join("a"));
+    make_varied_folder(&source);
+
+    let id = setup.add(between(&setup, &other).await, &source, &target);
+    let status = setup.succeed(id).await;
+    assert_eq!(status.files_total, 500 + 7);
+    assert!(tree(&target) == tree(&source));
+    assert_eq!(mode(&target.join("private")), 0o700);
+    assert_eq!(mode(&target.join("read-only")), 0o500);
+    let time = |folder: &Path| {
+        let modified = fs::metadata(folder.join("large.bin")).unwrap().modified();
+        let since = modified.unwrap().duration_since(SystemTime::UNIX_EPOCH);
+        since.unwrap().as_secs()
+    };
+    assert_eq!(time(&target), time(&source));
+    for folder in [&source, &target] {
+        fs::set_permissions(folder.join("read-only"), Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn losing_either_server_interrupts_a_copy_between_them() {
+    let setup = Setup::new().await;
+    let other = TestServer::start();
+    let (source, target) = (setup.server.folder().join("a"), other.folder().join("a"));
+    make_small_files(&source, 500);
+    write_large_file(&source.join("large.bin"));
+
+    let id = setup.add(between(&setup, &other).await, &source, &target);
+    let mut before = 0;
+    for lost in [&setup.server, &other] {
+        let enough = before + 20 * MIB as u64;
+        setup.until(id, |s| s.bytes_transferred > enough).await;
+        lost.cut_connections();
+        let status = setup.queue.wait(id).await.unwrap();
+        assert!(
+            matches!(status.state, JobState::Interrupted(_)),
+            "{status:?}"
+        );
+        assert_eq!(status.failures, 0, "{:?}", setup.queue.failures(id));
+        assert!(!target.join("large.bin").exists());
+        before = status.bytes_transferred;
+
+        let from = Connection::open("good", setup.server.options()).await;
+        let to = Connection::open("good", other.options()).await;
+        let direction = Direction::Between {
+            from: Arc::new(from.unwrap()),
+            to: Arc::new(to.unwrap()),
+        };
+        setup.queue.resume_with(id, direction);
+    }
+    let status = setup.succeed(id).await;
+    // Less than all of it again, because it did not start over.
+    assert!(status.bytes_transferred < status.bytes_total + 40 * MIB as u64);
+    assert!(tree(&target) == tree(&source));
+}
+
+#[tokio::test]
+async fn two_logins_to_one_server_do_not_copy_a_folder_into_itself() {
+    let setup = Setup::new().await;
+    let source = setup.server.folder().join("a");
+    make_small_files(&source, 3);
+    fs::create_dir(source.join("existing")).unwrap();
+    let before = tree(&source);
+    let direction = between(&setup, &setup.server).await;
+    for target in [source.join("copy"), source.join("existing"), source.clone()] {
+        let id = setup.add(direction.clone(), &source, &target);
+        assert_eq!(setup.finish(id).await.failures, 1);
+        let failures = setup.queue.failures(id);
+        assert!(matches!(*failures[0].error, Error::IntoItself { .. }));
+        assert!(tree(&source) == before, "nothing is left behind");
+    }
+    // Next to it is fine.
+    let target = setup.server.folder().join("ab");
+    setup.succeed(setup.add(direction, &source, &target)).await;
+    assert!(tree(&target) == before);
+}
+
+#[tokio::test]
+async fn copies_within_a_server_over_one_login() {
+    // Only as many sessions as an upload would need.
+    let server = TestServer::start_with("Subsystem sftp internal-sftp\nMaxSessions 4");
+    let setup = Setup::with(server).await;
+    let (source, target) = (
+        setup.server.folder().join("a"),
+        setup.server.folder().join("b"),
+    );
+    make_small_files(&source, 300);
+    fs::write(source.join("large.bin"), content(9 * MIB)).unwrap();
+    let direction = Direction::Between {
+        from: setup.connection.clone(),
+        to: setup.connection.clone(),
+    };
+    setup
+        .succeed(setup.add(direction.clone(), &source, &target))
+        .await;
+    assert!(tree(&target) == tree(&source));
+
+    let id = setup.add(direction, &source, &source.join("inside"));
+    assert_eq!(setup.finish(id).await.failures, 1);
+    let failures = setup.queue.failures(id);
+    assert!(matches!(*failures[0].error, Error::IntoItself { .. }));
+    assert!(tree(&target) == tree(&source));
 }

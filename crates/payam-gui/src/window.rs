@@ -255,13 +255,8 @@ impl Window {
     fn copy(&self, files: Dropped, to: usize) -> Result<(), &'static str> {
         let (target_pane, other_pane) = (&self.panes[to], &self.panes[1 - to]);
         let (location, _) = target_pane.place().ok_or("Open a folder first")?;
-        let direction = files.from.direction_to(&location);
-        let direction = direction.ok_or(match files.from.is_same_as(&location) {
-            true => "Files can't be copied within a server yet",
-            false => "Files can't be copied between two servers yet",
-        })?;
         self.transfers.add(Request {
-            direction,
+            direction: files.from.direction_to(&location),
             sources: files.sources,
             folder: files.folder,
             from: files.from,

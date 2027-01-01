@@ -4,7 +4,7 @@ A file transfer app for Linux, built on SSH, with a terminal attached.
 
 **Early development.** So far there is a window with two panes, each showing
 folders on this computer or a server, that copies files and whole folders between
-them. It also opens terminals on those servers. A command-line tool copies files
+them, also from one server to another. It also opens terminals on those servers. A command-line tool copies files
 too, for testing.
 
 ## Install
@@ -48,6 +48,9 @@ unless you set `ServerAliveInterval` in the SSH configuration.
 
 Drag a file or folder to the other pane to copy it, or select it and press
 Ctrl+Enter. You can also drop files from your file manager.
+Between two servers, or two folders of one server, the data passes through this
+computer, so the servers need not reach each other. Nothing is stored here on the
+way.
 To find something in the open folder, just start typing. The back button on the
 side of a mouse opens the parent folder, and the forward button returns.
 Right-click it to rename it, delete it or change its permissions.
@@ -74,6 +77,7 @@ cargo run -p payam-cli -- ls myserver:/var/log
 cargo run -p payam-cli -- get myserver:/var/log/syslog
 cargo run -p payam-cli -- put notes.txt myserver:Documents/
 cargo run --release -p payam-cli -- put photos myserver:Pictures/
+cargo run --release -p payam-cli -- copy myserver:Pictures/photos otherserver:
 ```
 
 `myserver` can be any host from your `~/.ssh/config`, or `user@host`.

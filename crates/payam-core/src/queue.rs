@@ -17,6 +17,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::changes::change_error;
 use crate::place::{Local, Place};
+use crate::shell::new_marker;
 use crate::striped::Striped;
 use crate::transfer::{CHUNK, Control, Stop, copy_file, copy_link, read_error};
 use crate::{Connection, Error, FileKind, Outcome, SftpSession, TransferOptions};
@@ -46,6 +47,25 @@ pub enum Direction {
     Local,
     Download(SharedConnection),
     Upload(SharedConnection),
+    /// From one server to another, or within one if both logins are the same.
+    /// The data passes through this computer, so the servers need not reach
+    /// each other.
+    Between {
+        from: SharedConnection,
+        to: SharedConnection,
+    },
+}
+
+impl Direction {
+    /// The logins to copy from and to; `None` is this computer.
+    fn ends(&self) -> (Option<&SharedConnection>, Option<&SharedConnection>) {
+        match self {
+            Self::Local => (None, None),
+            Self::Download(from) => (Some(from), None),
+            Self::Upload(to) => (None, Some(to)),
+            Self::Between { from, to } => (Some(from), Some(to)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -321,12 +341,10 @@ impl Queue {
         self.0.shared.announce();
     }
 
-    /// Continues a job over a new login, after the old one was lost.
-    pub fn resume_with(&self, id: JobId, connection: SharedConnection) {
-        self.with_job(id, |job| match &mut job.direction {
-            Direction::Local => {}
-            Direction::Download(old) | Direction::Upload(old) => *old = connection,
-        });
+    /// Continues a job over new logins, after an old one was lost. `direction`
+    /// must lead to the same places as before.
+    pub fn resume_with(&self, id: JobId, direction: Direction) {
+        self.with_job(id, |job| job.direction = direction);
         self.resume(id);
     }
 
@@ -729,39 +747,41 @@ async fn run_job(shared: &Arc<Shared>, id: JobId) -> JobState {
     }
 }
 
-/// A session, if one is needed, and which way it is used.
+/// A session on each server that is involved; `None` is this computer.
 #[derive(Clone)]
-enum Link {
-    Local,
-    Download(Arc<SftpSession>),
-    Upload(Arc<SftpSession>),
+struct Link {
+    from: Option<Arc<SftpSession>>,
+    to: Option<Arc<SftpSession>>,
 }
 
 impl Link {
     async fn open(direction: &Direction) -> Result<Self, Error> {
-        Ok(match direction {
-            Direction::Local => Self::Local,
-            Direction::Download(login) => {
-                Self::Download(Arc::new((**login).as_ref().sftp().await?))
+        let session = async |login: Option<&SharedConnection>| match login {
+            Some(login) => (**login).as_ref().sftp().await.map(Arc::new).map(Some),
+            None => Ok(None),
+        };
+        let (from, to) = direction.ends();
+        if let (Some(login), Some(other)) = (from, to) {
+            if Arc::ptr_eq(login, other) {
+                // Twice as many sessions could be more than a login allows.
+                let both = session(from).await?;
+                return Ok(Self {
+                    from: both.clone(),
+                    to: both,
+                });
             }
-            Direction::Upload(login) => Self::Upload(Arc::new((**login).as_ref().sftp().await?)),
-        })
-    }
-
-    fn session(&self) -> Option<&Arc<SftpSession>> {
-        match self {
-            Self::Local => None,
-            Self::Download(session) | Self::Upload(session) => Some(session),
         }
+        let (from, to) = tokio::try_join!(session(from), session(to))?;
+        Ok(Self { from, to })
     }
 
     /// Failures only leave folders with fewer restrictions for their owner.
     async fn set_final_modes(&self, modes: Vec<(PathBuf, u32)>) {
         // Inner folders come later and must be set while they are reachable.
         for (path, mode) in modes.into_iter().rev() {
-            let _ = match self {
-                Self::Local | Self::Download(_) => Local.set_path_mode(&path, mode).await,
-                Self::Upload(session) => session.sftp.set_path_mode(&path, mode).await,
+            let _ = match &self.to {
+                None => Local.set_path_mode(&path, mode).await,
+                Some(session) => session.sftp.set_path_mode(&path, mode).await,
             };
         }
     }
@@ -775,31 +795,27 @@ async fn run_on(
     bytes: &Bytes,
 ) -> Result<Done, Error> {
     let is_large = matches!(task.what, What::File { size } if size > LARGE_FILE);
-    let striped = (is_large && links.len() > 1).then(|| {
-        let sessions = links.iter().filter_map(Link::session).cloned().collect();
-        Striped::new(sessions, CHUNK as u64)
-    });
-    match (&links[0], striped) {
-        (Link::Local, _) => {
-            if let What::Root = task.what {
-                refuse_copy_into_itself(task).await?;
-            }
-            run_task((&Local, b""), &Local, task, control, bytes).await
+    let links = if is_large { links } else { &links[..1] };
+    let striped = |end: fn(&Link) -> Option<&Arc<SftpSession>>| {
+        let sessions: Vec<_> = links.iter().filter_map(end).cloned().collect();
+        (!sessions.is_empty()).then(|| Striped::new(sessions, CHUNK as u64))
+    };
+    let from = striped(|link| link.from.as_ref());
+    let to = striped(|link| link.to.as_ref());
+    if let What::Root = task.what {
+        match (&links[0].from, &links[0].to) {
+            (None, None) => refuse_copy_into_itself(task).await?,
+            (Some(from), Some(to)) => refuse_copy_into_same_server(from, to, task).await?,
+            _ => {}
         }
-        (Link::Download(session), None) => {
-            let from = (&session.sftp, session.host.as_bytes());
-            run_task(from, &Local, task, control, bytes).await
-        }
-        (Link::Download(session), Some(striped)) => {
-            let from = (&striped, session.host.as_bytes());
-            run_task(from, &Local, task, control, bytes).await
-        }
-        (Link::Upload(session), None) => {
-            run_task((&Local, b""), &session.sftp, task, control, bytes).await
-        }
-        (Link::Upload(_), Some(striped)) => {
-            run_task((&Local, b""), &striped, task, control, bytes).await
-        }
+    }
+    let host = links[0].from.as_ref();
+    let host = host.map_or(&b""[..], |session| session.host.as_bytes());
+    match (&from, &to) {
+        (None, None) => run_task((&Local, host), &Local, task, control, bytes).await,
+        (Some(from), None) => run_task((from, host), &Local, task, control, bytes).await,
+        (None, Some(to)) => run_task((&Local, host), to, task, control, bytes).await,
+        (Some(from), Some(to)) => run_task((from, host), to, task, control, bytes).await,
     }
 }
 
@@ -944,4 +960,51 @@ async fn refuse_copy_into_itself(task: &Task) -> Result<(), Error> {
         return Err(Error::IntoItself { path: source });
     }
     Ok(())
+}
+
+/// Like [`refuse_copy_into_itself`], for two logins that may lead to the same
+/// server under different names.
+async fn refuse_copy_into_same_server(
+    from: &Arc<SftpSession>,
+    to: &Arc<SftpSession>,
+    task: &Task,
+) -> Result<(), Error> {
+    if !from.is_folder(&task.source).await? {
+        return Ok(());
+    }
+    let source = from.full_path(&task.source).await?;
+    // The target itself may not exist yet.
+    let (folder, target) = if to.is_folder(&task.target).await? {
+        let target = to.full_path(&task.target).await?;
+        (target.clone(), target)
+    } else {
+        let parent = match task.target.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+            Some(parent) => parent,
+            None => return Ok(()),
+        };
+        let parent = to.full_path(parent).await?;
+        let target = parent.join(task.target.file_name().unwrap_or_default());
+        (parent, target)
+    };
+    if !target.starts_with(&source) {
+        return Ok(());
+    }
+
+    if Arc::ptr_eq(from, to) {
+        return Err(Error::IntoItself { path: source });
+    }
+
+    // Different servers often have the same paths, so see whether something
+    // created on one appears on the other.
+    let probe = folder.join(new_marker());
+    let created = to.sftp.create_folder(&probe).await;
+    created.map_err(|e| change_error("create a folder in", &folder, e))?;
+    let seen = from.sftp.info(&probe, false).await;
+    let _ = to.sftp.fs().remove_dir(&probe).await;
+    match seen {
+        Ok(Some(_)) => Err(Error::IntoItself { path: source }),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => Err(read_error(&source, e)),
+        _ => Ok(()),
+    }
 }
