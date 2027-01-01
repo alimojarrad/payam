@@ -50,8 +50,6 @@ pub struct Request {
 struct Row {
     id: JobId,
     request: Request,
-    /// The server to log in to if the connection is lost.
-    host: Option<String>,
 
     widget: gtk::ListBoxRow,
     details: gtk::Label,
@@ -241,32 +239,40 @@ impl Transfers {
                 self.queue.pause(row.id);
             }
             JobState::Paused => self.queue.resume(row.id),
-            JobState::Interrupted(_) => match &row.host {
-                Some(host) => self.reconnect(row, host.clone()),
-                None => self.queue.resume(row.id),
-            },
+            JobState::Interrupted(_) => self.reconnect(row),
             JobState::Finished | JobState::Cancelled => {}
         }
     }
 
-    /// Continues over a login that works, asking for a password if needed.
-    fn reconnect(self: &Rc<Self>, row: &Rc<Row>, host: String) {
+    /// Continues over logins that work, asking for passwords if needed.
+    fn reconnect(self: &Rc<Self>, row: &Rc<Row>) {
         row.waiting_for.set(Some("Connecting…"));
         let (this, row) = (self.clone(), row.clone());
         glib::spawn_future_local(async move {
-            let opened = this.context.connect(&host, &this.view).await;
+            let result = this.log_in_again(&row).await;
             row.waiting_for.set(None);
-            match opened {
-                Ok((remote, _)) => {
-                    this.queue.resume_with(row.id, remote.login.clone());
-                    let location = Location::Remote(remote);
-                    row.request.target_pane.renew(&location);
-                    row.request.other_pane.renew(&location);
-                }
+            match result {
+                Ok(direction) => this.queue.resume_with(row.id, direction),
                 Err(Error::Cancelled) => {}
                 Err(error) => row.request.target_pane.tell(&describe(&error)),
             }
         });
+    }
+
+    /// Checks the login to each server of a copy, and replaces lost ones.
+    async fn log_in_again(&self, row: &Row) -> Result<Direction, Error> {
+        let request = &row.request;
+        let mut ends = [request.from.clone(), request.to.clone()];
+        for end in &mut ends {
+            if let Location::Remote(_) = end {
+                let (remote, _) = self.context.connect(end.name(), &self.view).await?;
+                *end = Location::Remote(remote);
+                request.target_pane.renew(end);
+                request.other_pane.renew(end);
+            }
+        }
+        let [from, to] = &ends;
+        Ok(from.direction_to(to))
     }
 
     /// Cancels a job, or removes one that is over.
@@ -520,14 +526,9 @@ impl Row {
             .focusable(false)
             .child(&content)
             .build();
-        let host = [&request.from, &request.to]
-            .into_iter()
-            .find(|location| matches!(location, Location::Remote(_)))
-            .map(|location| location.name().to_owned());
         Rc::new(Self {
             id,
             request,
-            host,
             widget,
             details,
             progress,

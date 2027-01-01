@@ -282,13 +282,15 @@ impl Location {
         }
     }
 
-    /// `None` between two servers, which is not supported yet.
-    pub fn direction_to(&self, other: &Self) -> Option<Direction> {
+    pub fn direction_to(&self, other: &Self) -> Direction {
         match (self, other) {
-            (Self::Local, Self::Local) => Some(Direction::Local),
-            (Self::Remote(from), Self::Local) => Some(Direction::Download(from.login.clone())),
-            (Self::Local, Self::Remote(to)) => Some(Direction::Upload(to.login.clone())),
-            (Self::Remote(_), Self::Remote(_)) => None,
+            (Self::Local, Self::Local) => Direction::Local,
+            (Self::Remote(from), Self::Local) => Direction::Download(from.login.clone()),
+            (Self::Local, Self::Remote(to)) => Direction::Upload(to.login.clone()),
+            (Self::Remote(from), Self::Remote(to)) => Direction::Between {
+                from: from.login.clone(),
+                to: to.login.clone(),
+            },
         }
     }
 

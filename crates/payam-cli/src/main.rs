@@ -57,6 +57,17 @@ enum Command {
         #[command(flatten)]
         options: CopyOptions,
     },
+    /// Copy a file or folder from one server to another, through this computer
+    Copy {
+        /// HOST:PATH
+        source: String,
+
+        /// HOST or HOST:PATH; without a path, copies to your home folder
+        target: String,
+
+        #[command(flatten)]
+        options: CopyOptions,
+    },
 }
 
 #[derive(Args)]
@@ -150,7 +161,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             if sftp.is_folder(remote).await? {
                 drop(sftp);
                 let direction = Direction::Download(Arc::new(connection));
-                return copy_folder(direction, remote, &target, options).await;
+                return copy_in_queue(direction, remote, &target, options).await;
             }
             let mut meter = Meter::new();
             let result = sftp
@@ -175,7 +186,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             if source.is_dir() {
                 drop(sftp);
                 let direction = Direction::Upload(Arc::new(connection));
-                return copy_folder(direction, &source, &remote, options).await;
+                return copy_in_queue(direction, &source, &remote, options).await;
             }
             let mut meter = Meter::new();
             let result = sftp
@@ -184,10 +195,32 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             meter.clear();
             report(result)
         }
+        Command::Copy {
+            source,
+            target,
+            options,
+        } => {
+            let (from_host, path) = split_target(&source);
+            let source = Path::new(path);
+            let name = source.file_name().context("name a file to copy")?;
+            let (to_host, path) = split_target(&target);
+            let mut target = PathBuf::from(path);
+            // One after the other, because both may ask for a password.
+            let from = Connection::open(from_host, connect.clone()).await?;
+            let to = Connection::open(to_host, connect).await?;
+            if ends_with_slash(target.as_os_str()) || to.sftp().await?.is_folder(&target).await? {
+                target.push(name);
+            }
+            let direction = Direction::Between {
+                from: Arc::new(from),
+                to: Arc::new(to),
+            };
+            copy_in_queue(direction, source, &target, options).await
+        }
     }
 }
 
-async fn copy_folder(
+async fn copy_in_queue(
     direction: Direction,
     source: &Path,
     target: &Path,
