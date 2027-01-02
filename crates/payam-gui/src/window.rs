@@ -95,6 +95,11 @@ impl Window {
                 }
             })),
         ));
+        // Asks first if something would be interrupted, like the close button.
+        shortcuts.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("<Control>q"),
+            Some(gtk::NamedAction::new("window.close")),
+        ));
         window.add_controller(shortcuts);
 
         let this = Rc::new(Self {
