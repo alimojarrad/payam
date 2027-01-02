@@ -70,6 +70,9 @@ first, and keeps the image and named volumes. The list is updated after each
 action, when you return to the tab and with F5. The user you log in as must be
 allowed to run `docker` without `sudo`.
 
+Ctrl+Q quits Payam, and asks first if that would interrupt something. In a
+terminal, Ctrl+Q goes to the program running there instead.
+
 The command-line tool works without a window:
 
 ```
